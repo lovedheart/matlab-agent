@@ -7,9 +7,9 @@ UPSTREAM=${UPSTREAM:?set UPSTREAM to a matlab-mcp-server checkout}
 HERE=$(cd "$(dirname "$0")/.." && pwd)
 
 echo "== tool names =="
-grep -rhoE '"(evaluate_matlab_code|check_matlab_code|run_matlab_file|run_matlab_test_file|detect_matlab_toolboxes|list_available_matlabs|start_matlab_session|stop_matlab_session|eval_in_matlab_session|[a-z][a-z0-9_]{4,})"' \
-  "$UPSTREAM/internal/adaptors/mcp/tools" --include=definition.go --include=tool.go 2>/dev/null \
-  | tr -d '"' | grep -E '^[a-z][a-z0-9_]{4,}$' | sort -u > /tmp/upstream.tools
+# tool name = `name = "..."` const inside each tool package upstream
+grep -rhoE 'name[[:space:]]*=[[:space:]]*"[a-z0-9_]+"' "$UPSTREAM/internal/adaptors/mcp/tools" --include='*.go' 2>/dev/null \
+  | sed -E 's/.*"([a-z0-9_]+)".*/\1/' | grep -vE '^test' | sort -u > /tmp/upstream.tools
 grep -rhoE 'Name:\s*"[a-z0-9_]+"' "$HERE/internal/tools" | grep -oE '"[a-z0-9_]+"' | tr -d '"' | sort -u > /tmp/local.tools
 echo "-- in upstream, missing locally (add a tools/*.go + Table() row):"
 comm -23 /tmp/upstream.tools /tmp/local.tools | grep -vE '_(tool|test)$|^test' || true
