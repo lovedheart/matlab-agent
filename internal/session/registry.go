@@ -144,8 +144,10 @@ func (r *Registry) All() ([]entities.Session, error) {
 	}
 	for i := range ss {
 		switch {
-		case ss[i].PID <= 0:
+		case ss[i].PID == 0:
 			ss[i].State = entities.StateStarting // provisional row of an in-flight start
+		case ss[i].PID < 0:
+			ss[i].State = entities.StateStopped // stopping tombstone
 		case alive(ss[i].PID):
 			ss[i].State = entities.StateRunning
 		default:
@@ -274,6 +276,35 @@ func (r *Registry) DropIfStale(id int, grace time.Duration) (dropped bool, err e
 		return nil
 	})
 	return dropped, err
+}
+
+// MarkStopping pins the row for id as stopping (PID -1) and reports
+// whether it could, but ONLY while the row still matches the caller's
+// snapshot (pid+startedAt+claim token). A pinned row keeps its id out of
+// Claim's max+1 and the sweep's hands for the whole dir purge, closing
+// the free-id→re-claim-under-purge window; false means the row was
+// re-claimed, already stopping, or gone — the caller must not purge.
+func (r *Registry) MarkStopping(id int, want entities.Session) (bool, error) {
+	matched := false
+	err := r.withLock(func() error {
+		ss, err := r.load()
+		if err != nil {
+			return err
+		}
+		for i := range ss {
+			if ss[i].ID != id {
+				continue
+			}
+			if ss[i].PID != want.PID || ss[i].StartedAt != want.StartedAt || ss[i].ClaimToken != want.ClaimToken {
+				return nil // changed under us: not ours to purge
+			}
+			ss[i].PID = -1
+			matched = true
+			return r.save(ss)
+		}
+		return nil
+	})
+	return matched, err
 }
 
 // Promote finalizes the claimed provisional row for id with the real

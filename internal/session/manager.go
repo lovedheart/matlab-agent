@@ -84,6 +84,16 @@ func (m *Manager) Start(ctx context.Context, req entities.StartSessionRequest) (
 		return entities.Session{}, fmt.Errorf("MATLAB executable not found under %s", root)
 	}
 
+	// Validate the start budget BEFORE claiming or launching: a rejected
+	// request must leave no row, no dir, and no started MATLAB behind.
+	timeout := req.TimeoutSecs
+	if timeout <= 0 {
+		timeout = int(startupBuffer / time.Second)
+	}
+	if timeout > entities.MaxStartTimeoutSecs {
+		return entities.Session{}, fmt.Errorf("%w: timeout %ds exceeds the %ds maximum", entities.ErrUsage, timeout, entities.MaxStartTimeoutSecs)
+	}
+
 	// Claim the id atomically (compute+insert under one flock) with a
 	// fresh claim token: the row (PID 0) proves this start owns id+dir,
 	// so doctor --prune never wipes a booting session's files and no
@@ -194,13 +204,6 @@ func (m *Manager) Start(ctx context.Context, req entities.StartSessionRequest) (
 		return entities.Session{}, uerr
 	}
 
-	timeout := req.TimeoutSecs
-	if timeout <= 0 {
-		timeout = int(startupBuffer / time.Second)
-	}
-	if timeout > entities.MaxStartTimeoutSecs {
-		return entities.Session{}, fmt.Errorf("%w: timeout %ds exceeds the %ds maximum", entities.ErrUsage, timeout, entities.MaxStartTimeoutSecs)
-	}
 	port, _, err := waitForConnector(ctx, dir, timeout, pid)
 	if err != nil {
 		_ = syscall.Kill(pid, syscall.SIGKILL)
@@ -258,23 +261,24 @@ func (m *Manager) Stop(ctx context.Context, id int) error {
 			return fmt.Errorf("session s%d (pid %d) did not exit", id, s.PID)
 		}
 	}
-	// Cleanup while the row still exists: an id freed by the release
-	// below is immediately recyclable by a concurrent Start, and the
-	// title strip + watcher kill key on "(Session ID: n)".
-	if m.PreStopCleanup != nil {
-		m.PreStopCleanup(ctx, id, s.Dir)
+	// Pin the row (PID -1) while it still matches what we read, BEFORE
+	// deleting anything: the pin keeps the id unclaimable across the purge
+	// (Claim's max+1 skips it) and proves ownership — a row re-claimed or
+	// pinned by another actor is left to its owner instead of purged.
+	matched, merr := m.reg.MarkStopping(id, s)
+	if merr != nil {
+		return merr
 	}
-	if s.Dir != "" {
-		_ = os.RemoveAll(s.Dir) // session over: purge reusable state
-	}
-	// Release only while the row is the one we verified (token match;
-	// promoted rows and legacy rows both carry "").
-	if ours, rerr := m.reg.ReleaseIfMine(id, s.ClaimToken); rerr != nil {
-		return rerr
-	} else if !ours {
+	if !matched {
 		return fmt.Errorf("session s%d changed during stop; row left to its owner", id)
 	}
-	return nil
+	if m.PreStopCleanup != nil {
+		m.PreStopCleanup(ctx, id, m.reg.SessionDir(id))
+	}
+	// Purge the canonical dir only: a row's Dir field is data, not a
+	// license to delete whatever path it declares.
+	_ = os.RemoveAll(m.reg.SessionDir(id)) // session over: purge reusable state
+	return m.reg.Remove(id)                // pinned row: gone before the id is free again
 }
 
 func (m *Manager) List(ctx context.Context) ([]entities.Session, error) {
@@ -353,6 +357,17 @@ func (m *Manager) ResolveSessionID(v string) (int, error) {
 
 // Doctor reports registry entries whose PID is gone; prune deletes them.
 func (m *Manager) Doctor() (pruned []int, matlabs []entities.Session, err error) {
+	rows, matlabs, err := m.doctorRows()
+	for _, s := range rows {
+		pruned = append(pruned, s.ID)
+	}
+	return pruned, matlabs, err
+}
+
+// doctorRows is Doctor returning the full dead-row snapshots: Prune must
+// pin against exactly what the verdict saw, so a re-claimed row (new
+// pid/startedAt/token) can never match the stale snapshot.
+func (m *Manager) doctorRows() (pruned []entities.Session, matlabs []entities.Session, err error) {
 	ss, err := m.reg.All()
 	if err != nil {
 		return nil, nil, err
@@ -360,22 +375,23 @@ func (m *Manager) Doctor() (pruned []int, matlabs []entities.Session, err error)
 	for _, s := range ss {
 		if s.PID <= 0 {
 			// Provisional row of an in-flight (or crashed mid-claim)
-			// start. A bounded start promotes or releases well inside
-			// orphanSweepGrace; staleness keys off the row's StartedAt,
-			// never the filesystem — a not-yet-created dir or a
-			// transient stat error must not mark a live boot stale.
-			// Unparseable StartedAt (foreign write) counts as stale.
+			// start, or a stopping tombstone. A bounded start promotes
+			// or releases well inside orphanSweepGrace; staleness keys
+			// off the row's StartedAt, never the filesystem — a
+			// not-yet-created dir or a transient stat error must not
+			// mark a live boot stale. Unparseable StartedAt (foreign
+			// write) counts as stale.
 			stale := true
 			if t, terr := time.Parse(time.RFC3339, s.StartedAt); terr == nil {
 				stale = time.Since(t) > orphanSweepGrace
 			}
 			if stale {
-				pruned = append(pruned, s.ID)
+				pruned = append(pruned, s)
 			}
 			continue
 		}
 		if !alive(s.PID) {
-			pruned = append(pruned, s.ID)
+			pruned = append(pruned, s)
 		} else {
 			matlabs = append(matlabs, s)
 		}
@@ -384,34 +400,25 @@ func (m *Manager) Doctor() (pruned []int, matlabs []entities.Session, err error)
 }
 
 func (m *Manager) Prune() error {
-	pruned, _, err := m.Doctor()
+	pruned, _, err := m.doctorRows()
 	if err != nil {
 		return err
 	}
-	// Purge BEFORE releasing each row (the ordering Stop uses): while a
-	// row exists its id is not claimable, so a recycled dir can only
-	// ever be a fresh one.
-	rows, err := m.reg.All()
-	if err != nil {
+	// Purge each judged-dead row only while the row still matches that
+	// verdict (MarkStopping): pinning first keeps the id unclaimable
+	// across the RemoveAll and refuses rows a concurrent stop/re-claim
+	// changed since Doctor looked. A pinned row is then deleted, so the
+	// id frees only after its dir is gone.
+	if err := m.pruneDead(pruned); err != nil {
 		return err
 	}
-	dirs := map[int]string{}
 	live := map[string]bool{}
-	for _, s := range rows {
-		live[fmt.Sprintf("s%d", s.ID)] = true
-		if s.Dir != "" {
-			dirs[s.ID] = s.Dir
+	if rows, err := m.reg.All(); err == nil {
+		for _, s := range rows {
+			live[fmt.Sprintf("s%d", s.ID)] = true
 		}
-	}
-	for _, id := range pruned {
-		d := dirs[id]
-		if d == "" {
-			d = m.reg.SessionDir(id)
-		}
-		_ = os.RemoveAll(d)
-		if err := m.reg.Remove(id); err != nil {
-			return err
-		}
+	} else {
+		return err
 	}
 	// Row-less orphan dirs (crash between Claim and dir creation, or an
 	// interrupted cleanup): sweep ONLY the registry's own s<digits>
@@ -446,6 +453,26 @@ func (m *Manager) Prune() error {
 			continue // re-claimed by a fresh start while we swept
 		}
 		_ = os.RemoveAll(filepath.Join(m.reg.SessionsDir(), e.Name()))
+	}
+	return nil
+}
+
+// pruneDead pins-purges-deletes rows Doctor judged dead. MarkStopping
+// refuses rows changed since the verdict (re-claimed, or pinned by a
+// concurrent stop), so a healthy session re-claimed mid-sweep survives.
+func (m *Manager) pruneDead(pruned []entities.Session) error {
+	for _, s := range pruned {
+		matched, merr := m.reg.MarkStopping(s.ID, s)
+		if merr != nil {
+			return merr
+		}
+		if !matched {
+			continue // re-claimed or being stopped elsewhere: not ours
+		}
+		_ = os.RemoveAll(m.reg.SessionDir(s.ID)) // canonical only (row Dir is data, not a purge order)
+		if err := m.reg.Remove(s.ID); err != nil {
+			return err
+		}
 	}
 	return nil
 }

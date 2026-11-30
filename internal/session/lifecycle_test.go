@@ -1,6 +1,7 @@
 package session
 
 import (
+	"context"
 	"os"
 	"path/filepath"
 	"testing"
@@ -129,5 +130,102 @@ func TestPruneSweepStrictNames(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(m.reg.SessionsDir(), "s42")); !os.IsNotExist(err) {
 		t.Fatal("stale orphan s42 survived the sweep")
+	}
+}
+
+func TestMarkStoppingGuards(t *testing.T) {
+	r := tempRegistry(t)
+	p, err := r.Claim(entities.Session{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	bad := p
+	bad.PID = 999 // snapshot differs from the row
+	if ok, err := r.MarkStopping(p.ID, bad); err != nil || ok {
+		t.Fatalf("MarkStopping on mismatched snapshot: ok=%v err=%v", ok, err)
+	}
+	if ok, err := r.MarkStopping(p.ID, p); err != nil || !ok {
+		t.Fatalf("MarkStopping on matching snapshot: ok=%v err=%v", ok, err)
+	}
+	ss, _ := r.All()
+	if ss[0].PID != -1 || ss[0].State != entities.StateStopped {
+		t.Fatalf("pinned row: %+v", ss[0])
+	}
+	// A second actor's snapshot (pre-pin PID) must not match the tombstone.
+	if ok, _ := r.MarkStopping(p.ID, p); ok {
+		t.Fatal("second pin of the same row matched")
+	}
+}
+
+// TestPruneRespectsReclaim replays round-14 F14-3: a dead-row verdict is
+// stale the moment the id is re-claimed and promoted; the pinned purge
+// must refuse it and leave the live session's dir alone.
+func TestPruneRespectsReclaim(t *testing.T) {
+	t.Setenv("MATLAB_AGENT_HOME", t.TempDir())
+	m, err := NewManager()
+	if err != nil {
+		t.Fatal(err)
+	}
+	victim, err := m.reg.Claim(entities.Session{StartedAt: "2020-01-01T00:00:00Z"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(m.reg.SessionDir(victim.ID), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	verdict, _, err := m.doctorRows() // victim row is stale-provisional
+	if err != nil || len(verdict) != 1 {
+		t.Fatalf("verdict: %v err=%v", verdict, err)
+	}
+	// Reclaim + promote the same id before the purge runs.
+	if _, err := m.reg.ReleaseIfMine(victim.ID, victim.ClaimToken); err != nil {
+		t.Fatal(err)
+	}
+	fresh, err := m.reg.Claim(entities.Session{})
+	if err != nil || fresh.ID != victim.ID {
+		t.Fatalf("reclaim: %+v err=%v", fresh, err)
+	}
+	fresh.PID = os.Getpid() // "live" promoted session on the recycled id
+	if ok, err := m.reg.Promote(fresh.ID, fresh.ClaimToken, fresh); err != nil || !ok {
+		t.Fatalf("promote: ok=%v err=%v", ok, err)
+	}
+	if err := m.pruneDead(verdict); err != nil {
+		t.Fatal(err)
+	}
+	rows, _ := m.reg.All()
+	if len(rows) != 1 || rows[0].PID != os.Getpid() {
+		t.Fatalf("prune ate the re-claimed row: %+v", rows)
+	}
+	if _, err := os.Stat(m.reg.SessionDir(fresh.ID)); err != nil {
+		t.Fatalf("prune purged the re-claimed dir: %v", err)
+	}
+}
+
+// TestStopIgnoresForeignRowDir replays F14-2: a hand-written row may
+// name any purge path; only the canonical sessions/s<id> dir gets wiped.
+func TestStopIgnoresForeignRowDir(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("MATLAB_AGENT_HOME", home)
+	m, err := NewManager()
+	if err != nil {
+		t.Fatal(err)
+	}
+	victim := filepath.Join(home, "victim")
+	if err := os.MkdirAll(victim, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	row := entities.Session{ID: 1, PID: 4194304, Dir: victim,
+		StartedAt: time.Now().UTC().Format(time.RFC3339)}
+	if err := m.reg.Add(row); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.Stop(context.Background(), 1); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(victim); err != nil {
+		t.Fatal("foreign row.Dir was purged")
+	}
+	if rows, _ := m.reg.All(); len(rows) != 0 {
+		t.Fatalf("row survived stop: %+v", rows)
 	}
 }
