@@ -150,32 +150,48 @@ func annotateDesktopTitle(id, pid int) {
 }
 `
 	// One synchronous pass so the title is right when `start` returns...
-	assertTitle(env, uiPID, tag)
-	unhidePass(env, uiPID, tag)
+	pids := windowPIDs(pid)
+	assertTitle(env, pids, tag)
+	unhidePass(env, pids, tag)
 	// GNOME draws no titlebar for maximized windows, so a maximized restore
 	// hides the tag entirely; start every desktop windowed.
-	unmaximize(env, uiPID)
-	// ...then a detached loop that keeps the title and un-minimizes the
-	// window (an XWayland/GNOME race can leave a freshly mapped window in
-	// _NET_WM_STATE_HIDDEN, which renders WITHOUT the WM titlebar — the tag
-	// is then technically set but invisible): the desktop rewrites its own
-	// title, and this process (mat) is about to exit.
-	// Base title = everything before the first " | " (both old and new tag
-	// formats appended after one).
+	unmaximize(env, pids)
+	// ...then a detached loop: the desktop rewrites its own title, new
+	// figure/model windows appear later, and this process (mat) is about to
+	// exit. Every 5 s over the session's whole process tree (the desktop,
+	// figures and Simulink windows live in different child processes), tag
+	// each mapped, named window; re-clear stale minimized state. Base title
+	// = everything before the first " | " (older tags are replaced, not
+	// doubled).
 	script := fmt.Sprintf(`%stag=%q
 while kill -0 %d 2>/dev/null; do
-  for w in $(xdotool search --pid %s 2>/dev/null); do
-    n=$(xdotool getwindowname "$w" 2>/dev/null) || continue
-    case "$n" in
-      *"Connected to Agent"*) unhide "$w" ;;
-      MATLAB*)
-        t="${n%%%% | *} $tag"
-        xprop -id "$w" -f _NET_WM_NAME 8u -set _NET_WM_NAME "$t" 2>/dev/null
-        xprop -id "$w" -f WM_NAME 8s -set WM_NAME "$t" 2>/dev/null ;;
-    esac
+  kids=%d
+  pids=$kids
+  i=0
+  while [ $i -lt 2 ]; do
+    nk=$(for p in $kids; do pgrep -P $p 2>/dev/null; done)
+    [ -z "$nk" ] && break
+    pids="$pids $nk"
+    kids=$nk
+    i=$((i+1))
+  done
+  for p in $pids; do
+    for w in $(xdotool search --pid $p 2>/dev/null); do
+      n=$(xdotool getwindowname "$w" 2>/dev/null) || continue
+      case "$n" in
+        ""|*"Qt NET_WM User Time"*) continue ;;
+        *"Connected to Agent"*) unhide "$w"; continue ;;
+      esac
+      case "$(xwininfo -id "$w" 2>/dev/null)" in
+        *"Map State: IsViewable"*) ;; *) continue ;;
+      esac
+      t="${n%%%% | *} $tag"
+      xprop -id "$w" -f _NET_WM_NAME 8u -set _NET_WM_NAME "$t" 2>/dev/null
+      xprop -id "$w" -f WM_NAME 8s -set WM_NAME "$t" 2>/dev/null
+    done
   done
   sleep 5
-done`, unhide, tag, pid, uiPID)
+done`, unhide, tag, pid, pid)
 	cmd := exec.Command("sh", "-c", script)
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
 	cmd.Env = env
@@ -202,32 +218,55 @@ func workingDisplay() string {
 	return ""
 }
 
-// assertTitle tags every MATLAB-titled window of the UI process that does
-// not yet carry the tag; a previously appended tag (" | ...") is replaced,
-// never doubled. Renaming goes through xprop, NOT xdotool: Mutter reads the
-// title from _NET_WM_NAME typed UTF8_STRING, and xdotool's WM_NAME-only
-// (or wrongly typed) rename leaves an empty titlebar.
-func assertTitle(env []string, uiPID, tag string) {
-	out, err := envRun(env, "xdotool", "search", "--pid", uiPID)
-	if err != nil {
-		return
+// windowPIDs lists the compute pid plus its descendants two levels down —
+// the desktop (MATLABWindow), figure/model windows (catapult MATLAB child)
+// and any future UI helper all own X windows from different processes.
+func windowPIDs(root int) []string {
+	pids := []string{strconv.Itoa(root)}
+	frontier := pids
+	for depth := 0; depth < 2 && len(frontier) > 0 && len(pids) < 48; depth++ {
+		var next []string
+		for _, p := range frontier {
+			if out, err := exec.Command("pgrep", "-P", p).Output(); err == nil {
+				next = append(next, strings.Fields(string(out))...)
+			}
+		}
+		pids = append(pids, next...)
+		frontier = next
 	}
-	for _, w := range strings.Fields(string(out)) {
-		name, err := envRun(env, "xdotool", "getwindowname", w)
+	return pids
+}
+
+// assertTitle tags every mapped, named window of the given processes that
+// does not yet carry the tag (figures, Simulink models, the desktop). A
+// previously appended tag (" | ...") is replaced, never doubled. Renaming
+// goes through xprop, NOT xdotool: Mutter reads the title from
+// _NET_WM_NAME typed UTF8_STRING, and xdotool's WM_NAME-only (or wrongly
+// typed) rename leaves an empty titlebar.
+func assertTitle(env []string, pids []string, tag string) {
+	for _, p := range pids {
+		out, err := envRun(env, "xdotool", "search", "--pid", p)
 		if err != nil {
 			continue
 		}
-		n := strings.TrimRight(string(name), "\n")
-		if strings.Contains(n, "Connected to Agent") {
-			continue
+		for _, w := range strings.Fields(string(out)) {
+			name, err := envRun(env, "xdotool", "getwindowname", w)
+			if err != nil {
+				continue
+			}
+			n := strings.TrimSpace(string(name))
+			if n == "" || strings.Contains(n, "Connected to Agent") || strings.Contains(n, "Qt NET_WM User Time") {
+				continue
+			}
+			if info, _ := envRun(env, "xwininfo", "-id", w); !strings.Contains(string(info), "Map State: IsViewable") {
+				continue
+			}
+			base := n
+			if i := strings.Index(n, " | "); i >= 0 {
+				base = strings.TrimRight(n[:i], " ") // older "| Session ID:" tag
+			}
+			setTitle(env, w, base+" "+tag)
 		}
-		base := n
-		if i := strings.Index(n, " | "); i >= 0 {
-			base = strings.TrimRight(n[:i], " ") // older "| Session ID:" tag
-		} else if !strings.HasPrefix(n, "MATLAB") {
-			continue
-		}
-		setTitle(env, w, base+" "+tag)
 	}
 }
 
@@ -242,24 +281,26 @@ func setTitle(env []string, w, title string) {
 // or GNOME can leave on a freshly mapped MATLAB window (renders it without a
 // titlebar). Bounded: the state can arrive after mapping, so keep polling
 // while visible tagged windows report HIDDEN.
-func unhidePass(env []string, uiPID, tag string) {
+func unhidePass(env []string, pids []string, tag string) {
 	deadline := time.Now().Add(8 * time.Second)
 	for {
-		out, err := envRun(env, "xdotool", "search", "--pid", uiPID)
-		if err != nil {
-			return
-		}
 		hidden := false
-		for _, w := range strings.Fields(string(out)) {
-			name, err := envRun(env, "xdotool", "getwindowname", w)
-			if err != nil || !strings.Contains(string(name), "Connected to Agent") {
+		for _, p := range pids {
+			out, err := envRun(env, "xdotool", "search", "--pid", p)
+			if err != nil {
 				continue
 			}
-			info, _ := envRun(env, "xwininfo", "-id", w)
-			state, _ := envRun(env, "xprop", "-id", w, "_NET_WM_STATE")
-			if strings.Contains(string(info), "Map State: IsViewable") && strings.Contains(string(state), "HIDDEN") {
-				_ = envCmd(env, "xdotool", "windowactivate", w).Run()
-				hidden = true
+			for _, w := range strings.Fields(string(out)) {
+				name, err := envRun(env, "xdotool", "getwindowname", w)
+				if err != nil || !strings.Contains(string(name), "Connected to Agent") {
+					continue
+				}
+				info, _ := envRun(env, "xwininfo", "-id", w)
+				state, _ := envRun(env, "xprop", "-id", w, "_NET_WM_STATE")
+				if strings.Contains(string(info), "Map State: IsViewable") && strings.Contains(string(state), "HIDDEN") {
+					_ = envCmd(env, "xdotool", "windowactivate", w).Run()
+					hidden = true
+				}
 			}
 		}
 		if !hidden || time.Now().After(deadline) {
@@ -270,29 +311,31 @@ func unhidePass(env []string, uiPID, tag string) {
 }
 
 // unmaximize asks the window manager (EWMH _NET_WM_STATE client message) to
-// un-maximize the UI process's visible windows — GNOME hides the titlebar of
-// maximized windows entirely, so the tag would be set but unrenderable.
-// Needs the tiny wm_state helper (compiled once into the user cache dir);
-// silently skipped without a C compiler.
-func unmaximize(env []string, uiPID string) {
+// un-maximize the given processes' visible windows — GNOME hides the
+// titlebar of maximized windows entirely, so the tag would be set but
+// unrenderable. Needs the tiny wm_state helper (compiled once into the user
+// cache dir); silently skipped without a C compiler.
+func unmaximize(env []string, pids []string) {
 	helper := wmStateHelper()
 	if helper == "" {
 		return
 	}
-	out, err := envRun(env, "xdotool", "search", "--pid", uiPID)
-	if err != nil {
-		return
-	}
-	for _, w := range strings.Fields(string(out)) {
-		info, _ := envRun(env, "xwininfo", "-id", w)
-		if !strings.Contains(string(info), "Map State: IsViewable") {
+	for _, p := range pids {
+		out, err := envRun(env, "xdotool", "search", "--pid", p)
+		if err != nil {
 			continue
 		}
-		state, _ := envRun(env, "xprop", "-id", w, "_NET_WM_STATE")
-		if !strings.Contains(string(state), "MAXIMIZED") {
-			continue
+		for _, w := range strings.Fields(string(out)) {
+			info, _ := envRun(env, "xwininfo", "-id", w)
+			if !strings.Contains(string(info), "Map State: IsViewable") {
+				continue
+			}
+			state, _ := envRun(env, "xprop", "-id", w, "_NET_WM_STATE")
+			if !strings.Contains(string(state), "MAXIMIZED") {
+				continue
+			}
+			_ = envCmd(env, helper, w, "remove", "_NET_WM_STATE_MAXIMIZED_HORZ", "_NET_WM_STATE_MAXIMIZED_VERT").Run()
 		}
-		_ = envCmd(env, helper, w, "remove", "_NET_WM_STATE_MAXIMIZED_HORZ", "_NET_WM_STATE_MAXIMIZED_VERT").Run()
 	}
 }
 
