@@ -1,7 +1,8 @@
 // Package session: disk registry of CLI-owned MATLAB sessions.
 // State dir: $MATLAB_AGENT_HOME or ~/.matlab-agent
-//   sessions.json            — [{id,pid,port,apiKey,certFile,dir,...}] (0600)
-//   sessions/s<n>/           — cert.pem, connector.securePort, logs
+//
+//	sessions.json            — [{id,pid,port,apiKey,certFile,dir,...}] (0600)
+//	sessions/s<n>/           — cert.pem, connector.securePort, logs
 package session
 
 import (
@@ -12,7 +13,9 @@ import (
 	"path/filepath"
 	"sort"
 	"syscall"
+	"time"
 
+	"github.com/google/uuid"
 	"github.com/lovedheart/matlab-agent/internal/entities"
 )
 
@@ -140,9 +143,13 @@ func (r *Registry) All() ([]entities.Session, error) {
 		return nil, err
 	}
 	for i := range ss {
-		ss[i].State = entities.StateStopped
-		if alive(ss[i].PID) {
+		switch {
+		case ss[i].PID <= 0:
+			ss[i].State = entities.StateStarting // provisional row of an in-flight start
+		case alive(ss[i].PID):
 			ss[i].State = entities.StateRunning
+		default:
+			ss[i].State = entities.StateStopped
 		}
 	}
 	sort.Slice(ss, func(i, j int) bool { return ss[i].ID < ss[j].ID })
@@ -150,12 +157,12 @@ func (r *Registry) All() ([]entities.Session, error) {
 }
 
 // Claim atomically allocates the next id (holding the flock across
-// compute+insert, unlike a separate NextID+Add which two concurrent
-// `mat start` processes can both win) and inserts a provisional row with
-// PID 0. The row proves the id/dir belongs to an in-flight start until the
-// real row replaces it via Promote, or Start's cleanup deletes it.
-func (r *Registry) Claim(s entities.Session) (int, error) {
-	var id int
+// compute+insert, unlike a separate allocate+Add which two concurrent
+// `mat start` processes could win twice) and inserts a provisional row
+// (PID 0) stamped with a fresh claim token. The row proves the id and dir
+// belong to this in-flight start until PromoteIfMine replaces it or
+// ReleaseIfMine retires it.
+func (r *Registry) Claim(s entities.Session) (entities.Session, error) {
 	err := r.withLock(func() error {
 		ss, err := r.load()
 		if err != nil {
@@ -167,17 +174,112 @@ func (r *Registry) Claim(s entities.Session) (int, error) {
 				max = x.ID
 			}
 		}
-		id = max + 1
-		s.ID = id
+		s.ID = max + 1
 		s.Dir = r.SessionDir(s.ID)
+		s.ClaimToken = uuid.NewString()
+		if s.StartedAt == "" {
+			// A claim without a timestamp would sit in the "foreign
+			// write" stale bucket immediately; every real claim is now.
+			s.StartedAt = time.Now().UTC().Format(time.RFC3339)
+		}
 		return r.save(append(ss, s))
 	})
-	return id, err
+	return s, err
 }
 
-// Promote fills in the claimed provisional row for id.
-func (r *Registry) Promote(id int, fn func(*entities.Session)) error {
-	return r.Update(id, fn)
+// ClaimedUpdate applies fn to the row for id under the flock ONLY while
+// the row still carries the caller's claim token. matched=false means the
+// row was pruned and re-claimed by someone else in the meantime: the
+// caller must abandon, not mutate or delete the new owner's row.
+// keepToken=false marks promotion — the token is cleared, and from then
+// on the row belongs to whoever stops the process, not to a token.
+func (r *Registry) ClaimedUpdate(id int, token string, keepToken bool, fn func(*entities.Session)) (matched bool, err error) {
+	err = r.withLock(func() error {
+		ss, err := r.load()
+		if err != nil {
+			return err
+		}
+		for i := range ss {
+			if ss[i].ID == id {
+				if ss[i].ClaimToken != token {
+					return nil // no longer ours: leave it to its new owner
+				}
+				fn(&ss[i])
+				if !keepToken {
+					ss[i].ClaimToken = ""
+				}
+				matched = true
+				return r.save(ss)
+			}
+		}
+		return fmt.Errorf("session s%d not found", id)
+	})
+	return matched, err
+}
+
+// ReleaseIfMine deletes the row for id while it carries the caller's
+// token. It reports ours=false when a different claim owns the row; a
+// row that is already gone counts as ours (crash-pruned residue).
+func (r *Registry) ReleaseIfMine(id int, token string) (ours bool, err error) {
+	ours = false
+	err = r.withLock(func() error {
+		ss, err := r.load()
+		if err != nil {
+			return err
+		}
+		for i := range ss {
+			if ss[i].ID == id {
+				if ss[i].ClaimToken != token {
+					return nil // re-claimed: not ours to release
+				}
+				ours = true
+				return r.save(append(ss[:i], ss[i+1:]...))
+			}
+		}
+		ours = true // already gone (pruned after a crash): ours to clean up
+		return nil
+	})
+	return ours, err
+}
+
+// DropIfStale deletes the row for id only when it is provably abandoned:
+// no row (already gone), a token-less row (pre-claim legacy or foreign
+// write), or a claim whose StartedAt is older than grace or unparseable.
+// Rows re-claimed after a stale snapshot carry a fresh token+timestamp,
+// so a start that began during a sweep is never unclaimed by it.
+func (r *Registry) DropIfStale(id int, grace time.Duration) (dropped bool, err error) {
+	err = r.withLock(func() error {
+		ss, err := r.load()
+		if err != nil {
+			return err
+		}
+		for i := range ss {
+			if ss[i].ID == id {
+				stale := ss[i].ClaimToken == ""
+				if !stale {
+					if t, terr := time.Parse(time.RFC3339, ss[i].StartedAt); terr == nil {
+						stale = time.Since(t) > grace
+					} else {
+						stale = true
+					}
+				}
+				if !stale {
+					return nil // re-claimed while we swept: not ours
+				}
+				dropped = true
+				return r.save(append(ss[:i], ss[i+1:]...))
+			}
+		}
+		dropped = true // no row at all: a row-less orphan dir is purgeable
+		return nil
+	})
+	return dropped, err
+}
+
+// Promote finalizes the claimed provisional row for id with the real
+// session data, clearing its claim token.
+func (r *Registry) Promote(id int, token string, s entities.Session) (bool, error) {
+	return r.ClaimedUpdate(id, token, false, func(cur *entities.Session) { *cur = s })
 }
 
 func alive(pid int) bool {

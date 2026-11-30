@@ -48,21 +48,34 @@ type SessionState string
 const (
 	StateRunning SessionState = "running"
 	StateStopped SessionState = "stopped"
+	// StateStarting labels a provisional registry row (PID 0) of a
+	// session still mid-start; never a real session state.
+	StateStarting SessionState = "starting"
 )
+
+// MaxStartTimeoutSecs bounds every start budget; it must stay below
+// session.orphanSweepGrace so a bounded start always promotes or
+// releases its provisional row before maintenance reclaims it.
+const MaxStartTimeoutSecs = 3600
 
 // Session is a CLI-owned MATLAB session persisted in the registry.
 type Session struct {
-	ID          int          `json:"id"`
-	PID         int          `json:"pid"`
-	Port        string       `json:"port"`
-	APIKey      string       `json:"apiKey"`
-	CertFile    string       `json:"certFile"`
-	Dir         string       `json:"dir"`
-	MATLABRoot  string       `json:"matlabRoot"`
-	WorkingDir  string       `json:"workingDir"`
-	StartedAt   string       `json:"startedAt"`
-	ShowDesktop bool         `json:"showDesktop,omitempty"`
-	State       SessionState `json:"state,omitempty"` // computed by List, not persisted
+	ID          int    `json:"id"`
+	PID         int    `json:"pid"`
+	Port        string `json:"port"`
+	APIKey      string `json:"apiKey"`
+	CertFile    string `json:"certFile"`
+	Dir         string `json:"dir"`
+	MATLABRoot  string `json:"matlabRoot"`
+	WorkingDir  string `json:"workingDir"`
+	StartedAt   string `json:"startedAt"`
+	ShowDesktop bool   `json:"showDesktop,omitempty"`
+	// ClaimToken identifies the start that provisionally owns a row
+	// (PID 0); Promote clears it. Release/promote are refused unless a
+	// caller presents it — an id lost mid-boot can no longer be mutated
+	// or deleted by its previous owner.
+	ClaimToken string       `json:"claimToken,omitempty"`
+	State      SessionState `json:"state,omitempty"` // computed by All, not persisted
 }
 
 type EnvironmentInfo struct {

@@ -34,11 +34,15 @@ func TestRegistryAddRemoveList(t *testing.T) {
 	if len(ss) != 2 || ss[0].State != entities.StateRunning || ss[1].State != entities.StateStopped {
 		t.Fatalf("unexpected: %+v", ss)
 	}
-	if _, err := r.Claim(entities.Session{}); err != nil { // provisional s3
+	p3, err := r.Claim(entities.Session{}) // provisional s3
+	if err != nil {
 		t.Fatal(err)
 	}
-	if ss, _ := r.All(); len(ss) != 3 || ss[2].ID != 3 || ss[2].Dir != r.SessionDir(3) || ss[2].PID != 0 {
-		t.Fatalf("Claim = %+v", ss)
+	if p3.ID != 3 || p3.Dir != r.SessionDir(3) || p3.ClaimToken == "" {
+		t.Fatalf("Claim = %+v", p3)
+	}
+	if ss, _ := r.All(); len(ss) != 3 || ss[2].ID != 3 || ss[2].PID != 0 || ss[2].State != entities.StateStarting {
+		t.Fatalf("provisional row: %+v", ss)
 	}
 	if err := r.Remove(3); err != nil {
 		t.Fatal(err)
@@ -110,7 +114,7 @@ func TestClaimConcurrentDistinctIDs(t *testing.T) {
 				t.Error(err)
 				return
 			}
-			ids <- claimed
+			ids <- claimed.ID
 		}()
 	}
 	wg.Wait()
