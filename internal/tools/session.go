@@ -78,6 +78,15 @@ func startMATLABSessionCmd() entities.Command {
 				wd = abs
 			}
 			show, _ := fs.GetBool("show_desktop")
+			if show {
+				// MATLAB inherits DISPLAY; an unusable value (Wayland
+				// socket name, wedged server) makes it fall back to an
+				// invisible self-hosted Xvfb. Point it at a display the
+				// user can actually see when one is reachable.
+				if d := workingDisplay(ctx); d != "" && d != os.Getenv("DISPLAY") {
+					_ = os.Setenv("DISPLAY", d)
+				}
+			}
 			to, _ := fs.GetInt("timeout")
 			s, err := d.Manager.Start(ctx, entities.StartSessionRequest{
 				MATLABRoot: root, WorkingDir: wd, ShowDesktop: show, TimeoutSecs: to,
@@ -125,13 +134,23 @@ func annotateDesktopTitle(ctx context.Context, s entities.Session) {
 			return
 		}
 	}
-	display := workingDisplay(actx)
+	// Prefer the session's self-hosted X server (MATLAB spawns Xvfb+fluxbox
+	// when it cannot open the inherited DISPLAY); else a user-visible one.
+	private := false
+	display := privateDisplay(actx, pid)
+	if display == "" {
+		display = workingDisplay(actx)
+	} else {
+		private = true
+	}
 	if display == "" {
 		return // no usable X11 display (headless, pure Wayland, or wedged)
 	}
 	env := append(os.Environ(), "DISPLAY="+display)
 	uiPID := ""
-	for actx.Err() == nil && uiPID == "" {
+	// On a private display the tree gate is meaningless (it starts empty);
+	// the watcher catches windows as MATLAB maps them.
+	for !private && actx.Err() == nil && uiPID == "" {
 		if out, err := envRun(actx, env, "pgrep", "-P", strconv.Itoa(pid), "-f", "MATLABWindow"); err == nil && len(bytes.TrimSpace(out)) > 0 {
 			uiPID = strings.Fields(string(out))[0]
 			break
@@ -279,6 +298,37 @@ func stripTag(n string) string {
 		return strings.TrimRight(n[:i], " ")
 	}
 	return n
+}
+
+// privateDisplay finds a session's self-hosted X server: when MATLAB cannot
+// open the inherited DISPLAY it spawns its own Xvfb (+fluxbox) and renders
+// there, invisible to the user. Returns its ":NNNN" if X clients can reach
+// it, "" otherwise.
+func privateDisplay(ctx context.Context, pid int) string {
+	for _, p := range windowPIDs(pid) {
+		b, err := os.ReadFile("/proc/" + p + "/cmdline")
+		if err != nil {
+			continue
+		}
+		args := strings.Split(string(b), "\x00")
+		if len(args) == 0 || filepath.Base(args[0]) != "Xvfb" {
+			continue
+		}
+		for _, a := range args[1:] {
+			if !strings.HasPrefix(a, ":") {
+				continue
+			}
+			dctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+			c := exec.CommandContext(dctx, "xdotool", "getdisplaygeometry")
+			c.Env = append(os.Environ(), "DISPLAY="+a)
+			err := c.Run()
+			cancel()
+			if err == nil {
+				return a
+			}
+		}
+	}
+	return ""
 }
 
 // workingDisplay returns an X11 DISPLAY that an X client can actually open —

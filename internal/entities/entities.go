@@ -72,10 +72,10 @@ type EnvironmentInfo struct {
 
 // StartSessionRequest describes a new MATLAB to launch.
 type StartSessionRequest struct {
-	MATLABRoot   string
-	WorkingDir   string
-	ShowDesktop  bool
-	TimeoutSecs  int
+	MATLABRoot  string
+	WorkingDir  string
+	ShowDesktop bool
+	TimeoutSecs int
 }
 
 // Manager owns the lifecycle of CLI-launched MATLAB sessions.
