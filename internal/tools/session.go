@@ -7,8 +7,10 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -83,8 +85,13 @@ func startMATLABSessionCmd() entities.Command {
 				// socket name, wedged server) makes it fall back to an
 				// invisible self-hosted Xvfb. Point it at a display the
 				// user can actually see when one is reachable.
-				if d := workingDisplay(ctx); d != "" && d != os.Getenv("DISPLAY") {
-					_ = os.Setenv("DISPLAY", d)
+				if d, a := workingDisplay(ctx); d != "" {
+					if d != os.Getenv("DISPLAY") {
+						_ = os.Setenv("DISPLAY", d)
+					}
+					if a != "" && a != "/dev/null" && a != os.Getenv("XAUTHORITY") {
+						_ = os.Setenv("XAUTHORITY", a)
+					}
 				}
 			}
 			to, _ := fs.GetInt("timeout")
@@ -137,16 +144,17 @@ func annotateDesktopTitle(ctx context.Context, s entities.Session) {
 	// Prefer the session's self-hosted X server (MATLAB spawns Xvfb+fluxbox
 	// when it cannot open the inherited DISPLAY); else a user-visible one.
 	private := false
+	auth := "/dev/null"
 	display := privateDisplay(actx, pid)
 	if display == "" {
-		display = workingDisplay(actx)
+		display, auth = workingDisplay(actx)
 	} else {
 		private = true
 	}
 	if display == "" {
 		return // no usable X11 display (headless, pure Wayland, or wedged)
 	}
-	env := append(os.Environ(), "DISPLAY="+display)
+	env := displayEnv(display, auth)
 	uiPID := ""
 	// On a private display the tree gate is meaningless (it starts empty);
 	// the watcher catches windows as MATLAB maps them.
@@ -266,11 +274,11 @@ func clearDesktopTitles(ctx context.Context, id int, dir string) {
 			_ = os.Remove(pf)
 		}
 	}
-	d := workingDisplay(actx)
+	d, a := workingDisplay(actx)
 	if d == "" {
 		return
 	}
-	env := append(os.Environ(), "DISPLAY="+d)
+	env := displayEnv(d, a)
 	envDo(actx, env, "pkill", "-f", fmt.Sprintf(`^sh -c %s \(Session ID: %d\)`, watcherSentinel, id))
 	out, err := envRun(actx, env, "xdotool", "search", "--name", fmt.Sprintf(`Connected to Agent \(Session ID: %d\)`, id))
 	if err != nil {
@@ -300,6 +308,97 @@ func stripTag(n string) string {
 	return n
 }
 
+// displayEnv returns the process environment with DISPLAY set to d and
+// XAUTHORITY set to auth. Simply appending is wrong: with a pre-existing
+// (even empty) entry, glibc's getenv returns the first match and X clients
+// see "(null)".
+func displayEnv(d, auth string) []string {
+	env := make([]string, 0, len(os.Environ())+2)
+	for _, kv := range os.Environ() {
+		if !strings.HasPrefix(kv, "DISPLAY=") && !strings.HasPrefix(kv, "XAUTHORITY=") {
+			env = append(env, kv)
+		}
+	}
+	return append(env, "DISPLAY="+d, "XAUTHORITY="+auth)
+}
+
+// authCandidates lists X authority files worth probing, most-likely first:
+// the inherited one, GNOME/Xwayland's per-login cookies under
+// $XDG_RUNTIME_DIR (newest first — a GNOME restart mints a fresh one and
+// stale files yield "Invalid MIT-MAGIC-COOKIE-1 key"), then the default.
+// "/dev/null" (no auth) leads, for servers without access control.
+func authCandidates() []string {
+	out := []string{"/dev/null"}
+	seen := map[string]bool{}
+	add := func(a string) {
+		if a == "" || seen[a] {
+			return
+		}
+		seen[a] = true
+		out = append(out, a)
+	}
+	add(os.Getenv("XAUTHORITY"))
+	if g, err := filepath.Glob(filepath.Join(os.Getenv("XDG_RUNTIME_DIR"), ".mutter-Xwaylandauth.*")); err == nil {
+		sort.Slice(g, func(i, j int) bool {
+			si, sj := fileMTime(g[i]), fileMTime(g[j])
+			return si.After(sj)
+		})
+		for _, a := range g {
+			add(a)
+		}
+	}
+	if h, err := os.UserHomeDir(); err == nil {
+		add(filepath.Join(h, ".Xauthority"))
+	}
+	return out
+}
+
+func fileMTime(p string) time.Time {
+	st, err := os.Stat(p)
+	if err != nil {
+		return time.Time{}
+	}
+	return st.ModTime()
+}
+
+// workingDisplay finds an X11 DISPLAY + XAUTHORITY pair an X client can
+// actually open (desktop environments export values X clients reject, and a
+// restarted display server's old cookie no longer authenticates). Result is
+// cached per process; "" means no usable X11 (headless, pure Wayland, wedged).
+var (
+	wdOnce    sync.Once
+	wdDisplay string
+	wdAuth    string
+)
+
+func workingDisplay(ctx context.Context) (string, string) {
+	wdOnce.Do(func() {
+		auths := authCandidates()
+		seen := map[string]bool{}
+		for _, d := range []string{os.Getenv("DISPLAY"), ":0", ":1"} {
+			if d == "" || seen[d] {
+				continue
+			}
+			seen[d] = true
+			for _, a := range auths {
+				if ctx.Err() != nil {
+					return
+				}
+				cctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+				cmd := exec.CommandContext(cctx, "xdotool", "getdisplaygeometry")
+				cmd.Env = displayEnv(d, a)
+				err := cmd.Run()
+				cancel()
+				if err == nil {
+					wdDisplay, wdAuth = d, a
+					return
+				}
+			}
+		}
+	})
+	return wdDisplay, wdAuth
+}
+
 // privateDisplay finds a session's self-hosted X server: when MATLAB cannot
 // open the inherited DISPLAY it spawns its own Xvfb (+fluxbox) and renders
 // there, invisible to the user. Returns its ":NNNN" if X clients can reach
@@ -320,35 +419,12 @@ func privateDisplay(ctx context.Context, pid int) string {
 			}
 			dctx, cancel := context.WithTimeout(ctx, 2*time.Second)
 			c := exec.CommandContext(dctx, "xdotool", "getdisplaygeometry")
-			c.Env = append(os.Environ(), "DISPLAY="+a)
+			c.Env = displayEnv(a, "/dev/null")
 			err := c.Run()
 			cancel()
 			if err == nil {
 				return a
 			}
-		}
-	}
-	return ""
-}
-
-// workingDisplay returns an X11 DISPLAY that an X client can actually open —
-// desktop environments export values (e.g. the Wayland socket name) that
-// XClient apps reject, and a wedged server must not stall the probe. Empty
-// when none responds.
-func workingDisplay(ctx context.Context) string {
-	seen := map[string]bool{}
-	for _, d := range []string{os.Getenv("DISPLAY"), ":0", ":1"} {
-		if d == "" || seen[d] {
-			continue
-		}
-		seen[d] = true
-		cctx, cancel := context.WithTimeout(ctx, 2*time.Second)
-		cmd := exec.CommandContext(cctx, "xdotool", "getdisplaygeometry")
-		cmd.Env = append(os.Environ(), "DISPLAY="+d)
-		err := cmd.Run()
-		cancel()
-		if err == nil {
-			return d
 		}
 	}
 	return ""
