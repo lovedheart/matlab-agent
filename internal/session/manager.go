@@ -19,6 +19,7 @@ import (
 	"encoding/pem"
 	"errors"
 	"fmt"
+	"io"
 	"math/big"
 	"net"
 	"os"
@@ -374,15 +375,40 @@ func waitForConnector(ctx context.Context, dir string, timeoutSecs, pid int) (st
 	}
 }
 
-// lastLines returns up to n trailing lines of a file, or a placeholder.
+// lastLines returns up to n trailing lines of a file, reading only a bounded
+// tail window (a wedged MATLAB can spew a multi-MB stderr; the message goes
+// into a tool error, not a log viewer).
 func lastLines(path string, n int) string {
-	data, err := os.ReadFile(path)
-	if err != nil || len(bytes.TrimSpace(data)) == 0 {
+	f, err := os.Open(path)
+	if err != nil {
+		return "(no stderr log)"
+	}
+	defer f.Close()
+	const window = 64 << 10
+	size, err := f.Seek(0, io.SeekEnd)
+	if err != nil || size == 0 {
+		return "(no stderr log)"
+	}
+	start := max(int64(0), size-window)
+	if _, err := f.Seek(start, io.SeekStart); err != nil {
+		return "(no stderr log)"
+	}
+	data := make([]byte, min(size-start, window))
+	if _, err := io.ReadFull(f, data); err != nil {
+		return "(no stderr log)"
+	}
+	if len(bytes.TrimSpace(data)) == 0 {
 		return "(no stderr log)"
 	}
 	lines := strings.Split(strings.TrimRight(string(data), "\n"), "\n")
 	if len(lines) > n {
 		lines = lines[len(lines)-n:]
+	}
+	for i, l := range lines {
+		// One spewed progress bar can be the whole window; keep the message short.
+		if len(l) > 300 {
+			lines[i] = l[:300] + "…"
+		}
 	}
 	return strings.Join(lines, " | ")
 }

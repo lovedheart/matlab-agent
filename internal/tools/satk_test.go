@@ -1,6 +1,7 @@
 package tools
 
 import (
+	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
@@ -170,5 +171,93 @@ func TestSATKAssemblerRejectsNonFinite(t *testing.T) {
 	fs.Set("n", "1e400") // ParseFloat → +Inf
 	if _, err := assembleSATKCall("f", []string{"n"}, map[string]string{"n": "number"}, fs); err == nil {
 		t.Error("overflowing numeric arg must be rejected")
+	}
+}
+
+func TestSATKAssemblerInt64Bound(t *testing.T) {
+	// float64(9223372036854775807) rounds up to 2^63, so the old float-bound
+	// guard accepted it and int64(f) wrapped to MinInt64. The exact decimal
+	// path emits the boundary verbatim and rejects anything past it.
+	fs := pflag.NewFlagSet("x", pflag.ContinueOnError)
+	fs.String("i", "", "")
+	for _, v := range []string{"9223372036854775808", "9223372036854775809", "-9223372036854775809", "1e19"} {
+		fs.Set("i", v)
+		if _, err := assembleSATKCall("f", []string{"i"}, map[string]string{"i": "integer"}, fs); err == nil {
+			t.Errorf("%s out of int64 range must be rejected", v)
+		}
+	}
+	for _, tc := range []struct{ in, want string }{
+		{"9223372036854775807", "9223372036854775807"}, // MaxInt64 exact
+		{"-9223372036854775808", "-9223372036854775808"},
+		{"7.0", "7"}, // float-formatted whole number
+	} {
+		fs.Set("i", tc.in)
+		code, err := assembleSATKCall("f", []string{"i"}, map[string]string{"i": "integer"}, fs)
+		if err != nil || code != "f("+tc.want+")" {
+			t.Errorf("%s: got %q err %v want f(%s)", tc.in, code, err, tc.want)
+		}
+	}
+}
+
+func TestSATKDuplicateOrderDeduped(t *testing.T) {
+	// A duplicated order key panics pflag on the second fs.String.
+	content := `{"tools":[{"name":"dup_tool","inputSchema":{"properties":{"model":{"type":"string"}}}}],"signatures":{"dup_tool":{"function":"g","input":{"order":["model","model"]}}}}`
+	dir := t.TempDir()
+	path := filepath.Join(dir, "tools.json")
+	if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("MATLAB_SATK_TOOLS_FILE", path)
+	cmds := satkCommands()
+	if len(cmds) != 1 {
+		t.Fatalf("duplicate order should dedup, not drop the tool: %+v", cmds)
+	}
+	fs := pflag.NewFlagSet("dup_tool", pflag.ContinueOnError)
+	func() {
+		defer func() {
+			if r := recover(); r != nil {
+				t.Fatalf("flag registration panicked: %v", r)
+			}
+		}()
+		cmds[0].Flags(fs)
+	}()
+	if fs.Lookup("model") == nil {
+		t.Error("model flag missing")
+	}
+}
+
+func TestSATKListingMatchesDispatch(t *testing.T) {
+	// simulink_tools feeds the plugin's registration; anything the accept
+	// predicate rejects must be absent from the listing too.
+	content := `{"tools":[{"name":"good","inputSchema":{"properties":{"model":{"type":"string"}}}},{"name":"bad","inputSchema":{"properties":{"session":{"type":"string"}}}}],"signatures":{"good":{"function":"g","input":{"order":["model"]}},"bad":{"function":"b","input":{"order":["session"]}}}}`
+	dir := t.TempDir()
+	path := filepath.Join(dir, "tools.json")
+	if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("MATLAB_SATK_TOOLS_FILE", path)
+	_, tf, ok := loadSATKTools()
+	if !ok {
+		t.Fatal("fixture did not load")
+	}
+	tools, _, _ := acceptedSATKTools(tf)
+	if len(tools) != 1 || tools[0].Name != "good" {
+		t.Fatalf("listing must equal the dispatchable set, got %+v", tools)
+	}
+	cmds := satkCommands()
+	if len(cmds) != len(tools) {
+		t.Fatalf("listing (%d) and commands (%d) disagree", len(tools), len(cmds))
+	}
+}
+
+func TestSATKAssemblerRejectsMissingProperty(t *testing.T) {
+	// No schema property means no flag description and an empty-string call
+	// argument; such an entry is dropped rather than dispatched.
+	tf := satkToolsFile{}
+	if err := json.Unmarshal([]byte(`{"tools":[{"name":"t","inputSchema":{"properties":{}}}],"signatures":{"t":{"function":"f","input":{"order":["ghost"]}}}}`), &tf); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := satkAccepted(tf.Tools[0], tf.Signatures["t"]); ok {
+		t.Error("ordered arg absent from properties must reject the tool")
 	}
 }

@@ -9,6 +9,7 @@ package tools
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math"
 	"os"
@@ -109,6 +110,62 @@ func addonVersion(path string) []int {
 	return out
 }
 
+// satkAccepted is the ONE accept-predicate for the extension: it decides
+// whether a tools.json entry is safe to expose and returns its usable
+// argument order. satkCommands and simulinkToolsCmd must both run tools
+// through it — a tool listed but not dispatchable (or the reverse) lets the
+// plugin register a command that then dies with "unknown command".
+// Rejections: non-identifier tool name, an ordered arg whose name would
+// collide with the CLI's own flags (pflag panics on redefinition and
+// last-wins would hijack session selection), non-identifier or duplicate
+// order keys (duplicate fs.String panics too), and properties the schema
+// doesn't declare (the flag would carry an empty description and the
+// assembler would send an empty string).
+func satkAccepted(t satkTool, sig satkSig) ([]string, bool) {
+	if t.Name == "" || !validSATKName(t.Name) || validSATKName(sig.Function) == false {
+		return nil, false
+	}
+	seen := map[string]bool{}
+	order := make([]string, 0, len(sig.Input.Order))
+	for _, k := range sig.Input.Order {
+		if k == "session" || k == "session_id" || !validSATKName(k) {
+			return nil, false
+		}
+		if seen[k] {
+			continue // duplicate would panic fs.String; calling twice is meaningless
+		}
+		if _, ok := t.InputSchema.Properties[k]; !ok {
+			return nil, false
+		}
+		seen[k] = true
+		order = append(order, k)
+	}
+	return order, true
+}
+
+// acceptedSATKTools filters the whole file through satkCommands' predicate,
+// so the simulink_tools listing and the dispatchable commands agree by
+// construction.
+func acceptedSATKTools(tf satkToolsFile) ([]satkTool, map[string]satkSig, map[string][]string) {
+	tools := []satkTool{}
+	sigs := map[string]satkSig{}
+	orders := map[string][]string{}
+	for _, t := range tf.Tools {
+		sig, has := tf.Signatures[t.Name]
+		if !has {
+			continue
+		}
+		order, ok := satkAccepted(t, sig)
+		if !ok {
+			continue
+		}
+		tools = append(tools, t)
+		sigs[t.Name] = sig
+		orders[t.Name] = order
+	}
+	return tools, sigs, orders
+}
+
 // satkCommands builds one command per installed Simulink Agentic Toolkit
 // tool; empty when the toolbox is absent (the CLI then mirrors upstream
 // without the extension).
@@ -117,42 +174,25 @@ func satkCommands() []entities.Command {
 	if !ok {
 		return nil
 	}
-	cmds := make([]entities.Command, 0, len(tf.Tools))
-	for _, t := range tf.Tools {
-		sig, has := tf.Signatures[t.Name]
-		if !has || t.Name == "session" || !validSATKName(t.Name) {
-			continue
-		}
-		// A tool arg named session/session_id would collide with the
-		// --session flag (pflag panics on redefinition) — refuse the tool.
-		if hasReservedArg(sig.Input.Order) {
-			continue
-		}
-		cmds = append(cmds, satkToolCmd(t, sig))
+	tools, sigs, orders := acceptedSATKTools(tf)
+	cmds := make([]entities.Command, 0, len(tools))
+	for _, t := range tools {
+		cmds = append(cmds, satkToolCmd(t, sigs[t.Name], orders[t.Name]))
 	}
 	return cmds
-}
-
-func hasReservedArg(order []string) bool {
-	for _, k := range order {
-		if k == "session" || k == "session_id" {
-			return true
-		}
-	}
-	return false
 }
 
 var satkNameRe = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
 
 func validSATKName(s string) bool { return satkNameRe.MatchString(s) }
 
-func satkToolCmd(t satkTool, sig satkSig) entities.Command {
+func satkToolCmd(t satkTool, sig satkSig, order []string) entities.Command {
 	return entities.Command{
 		Name:    t.Name,
 		Summary: fmt.Sprintf("[SATK] %s", t.Title),
 		Flags: func(fs *pflag.FlagSet) {
 			AddSessionFlag(fs)
-			for _, p := range sig.Input.Order {
+			for _, p := range order {
 				prop := t.InputSchema.Properties[p]
 				fs.String(p, "", prop.Description)
 			}
@@ -162,7 +202,7 @@ func satkToolCmd(t satkTool, sig satkSig) entities.Command {
 			for name, prop := range t.InputSchema.Properties {
 				types[name] = prop.Type
 			}
-			code, err := assembleSATKCall(sig.Function, sig.Input.Order, types, fs)
+			code, err := assembleSATKCall(sig.Function, order, types, fs)
 			if err != nil {
 				return err
 			}
@@ -208,6 +248,21 @@ func assembleSATKCall(function string, order []string, types map[string]string, 
 			}
 			parts = append(parts, strconv.FormatBool(b))
 		case "number", "integer":
+			if argType == "integer" {
+				// Exact decimal path first: float64 cannot hold int64, so a
+				// 19-digit literal rounds ONTO the boundary (both
+				// 9223372036854775807 and ...809 become 2^63) and a pure
+				// float compare would silently mutate it. ErrRange is a real
+				// out-of-int64 value; ErrSyntax means float-formatted
+				// ("7.0", "1e3") and belongs to the float path below.
+				s := strings.TrimSpace(raw)
+				if i, err := strconv.ParseInt(s, 10, 64); err == nil {
+					parts = append(parts, strconv.FormatInt(i, 10))
+					continue
+				} else if errors.Is(err, strconv.ErrRange) {
+					return "", fmt.Errorf("%w: --%s: integer value %s is outside int64", entities.ErrUsage, p, s)
+				}
+			}
 			f, err := strconv.ParseFloat(raw, 64)
 			if err != nil {
 				return "", fmt.Errorf("%w: --%s expects a number", entities.ErrUsage, p)
@@ -219,9 +274,11 @@ func assembleSATKCall(function string, order []string, types map[string]string, 
 				return "", fmt.Errorf("%w: --%s: non-finite number", entities.ErrUsage, p)
 			}
 			if argType == "integer" {
-				// Mirror upstream assembler.go: whole numbers only, int64 range.
-				if f != math.Trunc(f) || f > math.MaxInt64 || f < math.MinInt64 {
-					return "", fmt.Errorf("%w: --%s: integer value %g is not a whole number in range", entities.ErrUsage, p, f)
+				// Mirror upstream assembler.go: whole numbers only, and the
+				// bounds are EXCLUSIVE because float64(2^63-1) rounds up to
+				// 2^63, which int64() would wrap to MinInt64.
+				if f != math.Trunc(f) || f >= 1<<63 || f < -(1<<63) {
+					return "", fmt.Errorf("%w: --%s: integer value %g is not a whole number in int64 range", entities.ErrUsage, p, f)
 				}
 				parts = append(parts, strconv.FormatInt(int64(f), 10))
 			} else {
@@ -251,15 +308,18 @@ func simulinkToolsCmd() entities.Command {
 	return entities.Command{
 		Name:    "simulink_tools",
 		Summary: "List Simulink Agentic Toolkit tools (when the toolbox is installed)",
-		Run: func(ctx context.Context, d *entities.Deps, fs *pflag.FlagSet, args []string) error {
+		Run: func(ctx context.Context, d *entities.Deps, fs *pflag.FlagSet, _ []string) error {
 			path, tf, ok := loadSATKTools()
 			if !ok {
 				d.Out.Result(map[string]any{"tools": []any{}}, "Simulink Agentic Toolkit not installed (install simulink-agentic-toolkit.mltbx)")
 				return nil
 			}
-			payload := map[string]any{"source": path, "tools": tf.Tools, "signatures": tf.Signatures}
-			lines := make([]string, 0, len(tf.Tools))
-			for _, t := range tf.Tools {
+			// Same predicate as satkCommands: the plugin registers from this
+			// listing, so rejected entries must be absent here too.
+			tools, sigs, _ := acceptedSATKTools(tf)
+			payload := map[string]any{"source": path, "tools": tools, "signatures": sigs}
+			lines := make([]string, 0, len(tools))
+			for _, t := range tools {
 				lines = append(lines, fmt.Sprintf("%s\t%s", t.Name, t.Title))
 			}
 			d.Out.Result(payload, strings.Join(lines, "\n"))
