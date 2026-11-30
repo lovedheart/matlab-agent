@@ -253,6 +253,43 @@ const (
 	watcherPIDFile  = "title-watcher.pid"
 )
 
+// procIsWatcher reports whether pid's own cmdline carries the watcher
+// script: one argv element starting with the sentinel AND naming the
+// session id. Contains-style matching over the joined cmdline is unsafe —
+// separate args (a grep pattern, an editor buffer) can each contribute one
+// string without the process being the watcher.
+func procIsWatcher(pid int, sentinel, sid string) bool {
+	cb, err := os.ReadFile("/proc/" + strconv.Itoa(pid) + "/cmdline")
+	if err != nil {
+		return false
+	}
+	for _, arg := range strings.Split(string(cb), "\x00") {
+		if strings.HasPrefix(arg, sentinel) && strings.Contains(arg, sid) {
+			return true
+		}
+	}
+	return false
+}
+
+// procPGID reads a process's real process group from /proc/<pid>/stat.
+// comm (field 2) is parenthesized and may itself contain parens or spaces,
+// so everything after the LAST ") " is fixed-field: state ppid pgrp.
+func procPGID(pid int) int {
+	st, err := os.ReadFile("/proc/" + strconv.Itoa(pid) + "/stat")
+	if err != nil {
+		return 0
+	}
+	c := strings.LastIndex(string(st), ") ")
+	if c < 0 {
+		return 0
+	}
+	if f := strings.Fields(string(st)[c+2:]); len(f) > 2 {
+		pg, _ := strconv.Atoi(f[2])
+		return pg
+	}
+	return 0
+}
+
 // tagMarker identifies titles this CLI owns; the full tag is
 // "<tagMarker> (Session ID: <n>)".
 const tagMarker = "| Connected to Agent"
@@ -272,24 +309,16 @@ func clearDesktopTitles(ctx context.Context, id int, dir string) {
 			if wpid, err := strconv.Atoi(strings.TrimSpace(string(b))); err == nil && wpid > 0 {
 				// Stale pidfiles survive session-dir reuse (NextID recycles
 				// ids, Remove leaves the dir): only kill a process that is
-				// verifiably THIS session's watcher — its cmdline must
-				// contain the sentinel and this session id.
-				if cb, cerr := os.ReadFile("/proc/" + strconv.Itoa(wpid) + "/cmdline"); cerr == nil {
-					cl := string(cb)
-					if strings.Contains(cl, watcherSentinel) && strings.Contains(cl, fmt.Sprintf("(Session ID: %d)", id)) {
-						// Kill the whole group: the watcher is its leader
-						// (setsid), and its in-flight `timeout ... xprop`
-						// children would otherwise tag windows after the
-						// strip loop below.
-						pgid := wpid
-						if st, serr := os.ReadFile("/proc/" + strconv.Itoa(wpid) + "/stat"); serr == nil {
-							if f := strings.Fields(string(st)); len(f) > 4 {
-								if v, verr := strconv.Atoi(f[4]); verr == nil {
-									pgid = v
-								}
-							}
-						}
-						_ = syscall.Kill(-pgid, syscall.SIGKILL)
+				// verifiably THIS session's watcher.
+				if procIsWatcher(wpid, watcherSentinel, fmt.Sprintf("(Session ID: %d)", id)) {
+					// Group-kill (watcher is its setsid'd leader, so its
+					// pgid is its pid) so in-flight `timeout ... xprop`
+					// children cannot tag windows after the strip below.
+					// Only trust the group kill while pgid == wpid — a
+					// reused pid would not be a group leader.
+					if procPGID(wpid) == wpid {
+						_ = syscall.Kill(-wpid, syscall.SIGKILL)
+					} else {
 						_ = syscall.Kill(wpid, syscall.SIGKILL)
 					}
 				}
@@ -361,7 +390,7 @@ func authCandidates() []string {
 		out = append(out, a)
 	}
 	add(os.Getenv("XAUTHORITY"))
-	if rt := os.Getenv("XDG_RUNTIME_DIR"); rt != "" { // else: never Glob in CWD
+	if rt := os.Getenv("XDG_RUNTIME_DIR"); rt != "" && filepath.IsAbs(rt) { // never Glob in CWD
 		if g, err := filepath.Glob(filepath.Join(rt, ".mutter-Xwaylandauth.*")); err == nil {
 			sort.Slice(g, func(i, j int) bool { return fileMTime(g[i]).After(fileMTime(g[j])) })
 			for i, a := range g {
@@ -648,20 +677,30 @@ func wmStateHelper(ctx context.Context) string {
 		return ""
 	}
 	_ = os.Remove(filepath.Join(dir, "wm_state.failed"))
-	src := filepath.Join(dir, "wm_state.c")
-	if err := os.WriteFile(src, []byte(wmStateC), 0o600); err != nil {
+	// Unique source path too: two concurrent starts must not let one
+	// compiler read the .c while the other rewrites it.
+	sf, err := os.CreateTemp(dir, "wm_state-*.c")
+	if err != nil {
 		return ""
 	}
-	var realFailure bool
+	src := sf.Name()
+	if _, err := sf.WriteString(wmStateC); err != nil {
+		sf.Close()
+		os.Remove(src)
+		return ""
+	}
+	_ = sf.Close()
+	var realFailure, noCompiler bool = false, true
 	for _, cc := range []string{"cc", "gcc", "clang"} {
 		if _, err := exec.LookPath(cc); err != nil {
 			continue
 		}
+		noCompiler = false
 		// Per-process unique temp: two concurrent starts must not feed the
 		// same path to their compilers.
 		out, terr := os.CreateTemp(dir, "wm_state-*")
 		if terr != nil {
-			return ""
+			continue
 		}
 		tmp := out.Name()
 		_ = out.Close()
@@ -672,6 +711,7 @@ func wmStateHelper(ctx context.Context) string {
 		ee, ran := err.(*exec.ExitError)
 		if err == nil {
 			if err := os.Chmod(tmp, 0o755); err == nil && os.Rename(tmp, bin) == nil {
+				_ = os.Remove(src)
 				return bin
 			}
 		} else if ran && ee.ExitCode() != -1 { // compiler ran and genuinely failed (missing X headers)
@@ -679,8 +719,12 @@ func wmStateHelper(ctx context.Context) string {
 		}
 		_ = os.Remove(tmp)
 	}
-	if realFailure && ctx.Err() == nil {
-		_ = os.WriteFile(filepath.Join(dir, "wm_state.failed"), []byte("wm_state compile failed\n"), 0o600)
+	_ = os.Remove(src)
+	// Remember only durable outcomes: no compiler installed at all, or one
+	// that ran and failed (missing X dev headers). A ctx-killed probe is
+	// transient and must not latch.
+	if (realFailure || noCompiler) && ctx.Err() == nil {
+		_ = os.WriteFile(filepath.Join(dir, "wm_state.failed"), []byte("wm_state compile unavailable\n"), 0o600)
 	}
 	return ""
 }
