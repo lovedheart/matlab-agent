@@ -74,9 +74,13 @@ func (m *Manager) Start(ctx context.Context, req entities.StartSessionRequest) (
 
 	id, err := m.reg.NextID()
 	if err != nil {
-		return entities.Session{}, err
+		return entities.Session{}, fmt.Errorf("next session id: %w", err)
 	}
 	dir := m.reg.SessionDir(id)
+	// NextID recycles ids and Remove left the dir: purge stale state
+	// (connector.securePort, mcp_startup_error.txt, certs, watcher pidfile)
+	// so waitForConnector can never observe the PREVIOUS session's files.
+	_ = os.RemoveAll(dir)
 	if err := os.MkdirAll(filepath.Join(dir, "assets"), 0o700); err != nil {
 		return entities.Session{}, err
 	}
@@ -304,9 +308,11 @@ func (m *Manager) Prune() error {
 		return err
 	}
 	for _, id := range pruned {
+		dir := m.reg.SessionDir(id)
 		if err := m.reg.Remove(id); err != nil {
 			return err
 		}
+		_ = os.RemoveAll(dir) // registry entry gone; nothing may reuse these files
 	}
 	return nil
 }

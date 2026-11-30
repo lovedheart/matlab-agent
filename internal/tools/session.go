@@ -766,6 +766,9 @@ func stopMATLABSessionCmd() entities.Command {
 				return err
 			}
 			clearDesktopTitles(ctx, id, dir)
+			if dir != "" {
+				_ = os.RemoveAll(dir) // session over: purge reusable state
+			}
 			d.Out.Result(
 				map[string]any{"response_text": fmt.Sprintf("MATLAB session s%d stopped", id)},
 				fmt.Sprintf("s%d stopped in %.1fs", id, time.Since(start).Seconds()))
