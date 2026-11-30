@@ -136,23 +136,40 @@ func annotateDesktopTitle(id, pid int) {
 		return // no desktop UI process (headless, or a UI we cannot address)
 	}
 	tag := fmt.Sprintf("| Connected to Agent (Session ID: %d)", id)
+	unhide := `unhide() {
+  w=$1
+  case "$(xwininfo -id "$w" 2>/dev/null)" in
+    *"Map State: IsViewable"*) ;;
+    *) return ;;
+  esac
+  case "$(xprop -id "$w" _NET_WM_STATE 2>/dev/null)" in
+    *HIDDEN*) ;;
+    *) return ;;
+  esac
+  xdotool windowactivate "$w" 2>/dev/null
+}
+`
 	// One synchronous pass so the title is right when `start` returns...
 	assertTitle(env, uiPID, tag)
-	// ...then a detached re-assert loop: the desktop rewrites its own title,
-	// and this process (mat) is about to exit. Exits with the MATLAB session.
+	unhidePass(env, uiPID, tag)
+	// ...then a detached loop that keeps the title and un-minimizes the
+	// window (an XWayland/GNOME race can leave a freshly mapped window in
+	// _NET_WM_STATE_HIDDEN, which renders WITHOUT the WM titlebar — the tag
+	// is then technically set but invisible): the desktop rewrites its own
+	// title, and this process (mat) is about to exit.
 	// Base title = everything before the first " | " (both old and new tag
 	// formats appended after one).
-	script := fmt.Sprintf(`tag=%q
+	script := fmt.Sprintf(`%stag=%q
 while kill -0 %d 2>/dev/null; do
   for w in $(xdotool search --pid %s 2>/dev/null); do
     n=$(xdotool getwindowname "$w" 2>/dev/null) || continue
     case "$n" in
-      *"Connected to Agent"*) continue ;;
+      *"Connected to Agent"*) unhide "$w" ;;
       MATLAB*) xdotool set_window --name "${n%% | *} $tag" "$w" 2>/dev/null ;;
     esac
   done
   sleep 5
-done`, tag, pid, uiPID)
+done`, unhide, tag, pid, uiPID)
 	cmd := exec.Command("sh", "-c", script)
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
 	cmd.Env = env
@@ -203,6 +220,37 @@ func assertTitle(env []string, uiPID, tag string) {
 			continue
 		}
 		_ = envCmd(env, "xdotool", "set_window", "--name", base+" "+tag, w).Run()
+	}
+}
+
+// unhidePass clears the minimized/hidden window-manager state that XWayland
+// or GNOME can leave on a freshly mapped MATLAB window (renders it without a
+// titlebar). Bounded: the state can arrive after mapping, so keep polling
+// while visible tagged windows report HIDDEN.
+func unhidePass(env []string, uiPID, tag string) {
+	deadline := time.Now().Add(8 * time.Second)
+	for {
+		out, err := envRun(env, "xdotool", "search", "--pid", uiPID)
+		if err != nil {
+			return
+		}
+		hidden := false
+		for _, w := range strings.Fields(string(out)) {
+			name, err := envRun(env, "xdotool", "getwindowname", w)
+			if err != nil || !strings.Contains(string(name), "Connected to Agent") {
+				continue
+			}
+			info, _ := envRun(env, "xwininfo", "-id", w)
+			state, _ := envRun(env, "xprop", "-id", w, "_NET_WM_STATE")
+			if strings.Contains(string(info), "Map State: IsViewable") && strings.Contains(string(state), "HIDDEN") {
+				_ = envCmd(env, "xdotool", "windowactivate", w).Run()
+				hidden = true
+			}
+		}
+		if !hidden || time.Now().After(deadline) {
+			return
+		}
+		time.Sleep(500 * time.Millisecond)
 	}
 }
 
