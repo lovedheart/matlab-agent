@@ -1,10 +1,13 @@
 package tools
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 
@@ -87,6 +90,9 @@ func startMATLABSessionCmd() entities.Command {
 					ver = r.ConsoleOutput
 				}
 			}
+			if s.ShowDesktop {
+				annotateDesktopTitle(s.ID, s.PID)
+			}
 			d.Out.Result(
 				map[string]any{
 					"session_id":    s.ID,
@@ -96,6 +102,48 @@ func startMATLABSessionCmd() entities.Command {
 				fmt.Sprintf("s%d pid=%d port=%s dir=%s", s.ID, s.PID, s.Port, s.WorkingDir))
 			return nil
 		},
+	}
+}
+
+// annotateDesktopTitle renames the MATLAB desktop's window so several
+// desktop sessions are tellable apart. R2026b renders the desktop chrome in
+// a separate MATLABWindow child process (the compute process's own AWT sees
+// zero frames, so there is no in-eval hook); we find that child and set its
+// window names over X11/XWayland via xdotool. Best-effort: no DISPLAY, no
+// xdotool, or a pure-Wayland UI degrades to a silent no-op.
+func annotateDesktopTitle(id, pid int) {
+	if os.Getenv("DISPLAY") == "" {
+		return
+	}
+	if _, err := exec.LookPath("xdotool"); err != nil {
+		return
+	}
+	deadline := time.Now().Add(20 * time.Second)
+	child := ""
+	for child == "" && time.Now().Before(deadline) {
+		if out, err := exec.Command("pgrep", "-P", strconv.Itoa(pid), "-f", "MATLABWindow").Output(); err == nil && len(bytes.TrimSpace(out)) > 0 {
+			child = strings.Fields(string(out))[0]
+			break
+		}
+		time.Sleep(500 * time.Millisecond)
+	}
+	if child == "" {
+		return // no desktop UI process (e.g. headless, or Wayland-native UI)
+	}
+	tag := fmt.Sprintf("  |  Session ID: s%d", id)
+	for time.Now().Before(deadline) {
+		out, err := exec.Command("xdotool", "search", "--pid", child, "--name", "^MATLAB").Output()
+		if err == nil && strings.TrimSpace(string(out)) != "" {
+			for _, w := range strings.Fields(string(out)) {
+				name, err := exec.Command("xdotool", "getwindowname", w).Output()
+				if err != nil || strings.Contains(string(name), "Session ID:") {
+					continue
+				}
+				_ = exec.Command("xdotool", "set_window", "--name", strings.TrimSpace(string(name))+tag, w).Run()
+			}
+			return
+		}
+		time.Sleep(500 * time.Millisecond)
 	}
 }
 
