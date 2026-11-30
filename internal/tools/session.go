@@ -152,6 +152,9 @@ func annotateDesktopTitle(id, pid int) {
 	// One synchronous pass so the title is right when `start` returns...
 	assertTitle(env, uiPID, tag)
 	unhidePass(env, uiPID, tag)
+	// GNOME draws no titlebar for maximized windows, so a maximized restore
+	// hides the tag entirely; start every desktop windowed.
+	unmaximize(env, uiPID)
 	// ...then a detached loop that keeps the title and un-minimizes the
 	// window (an XWayland/GNOME race can leave a freshly mapped window in
 	// _NET_WM_STATE_HIDDEN, which renders WITHOUT the WM titlebar — the tag
@@ -165,7 +168,10 @@ while kill -0 %d 2>/dev/null; do
     n=$(xdotool getwindowname "$w" 2>/dev/null) || continue
     case "$n" in
       *"Connected to Agent"*) unhide "$w" ;;
-      MATLAB*) xdotool set_window --name "${n%% | *} $tag" "$w" 2>/dev/null ;;
+      MATLAB*)
+        t="${n%%%% | *} $tag"
+        xprop -id "$w" -f _NET_WM_NAME 8u -set _NET_WM_NAME "$t" 2>/dev/null
+        xprop -id "$w" -f WM_NAME 8s -set WM_NAME "$t" 2>/dev/null ;;
     esac
   done
   sleep 5
@@ -198,7 +204,9 @@ func workingDisplay() string {
 
 // assertTitle tags every MATLAB-titled window of the UI process that does
 // not yet carry the tag; a previously appended tag (" | ...") is replaced,
-// never doubled.
+// never doubled. Renaming goes through xprop, NOT xdotool: Mutter reads the
+// title from _NET_WM_NAME typed UTF8_STRING, and xdotool's WM_NAME-only
+// (or wrongly typed) rename leaves an empty titlebar.
 func assertTitle(env []string, uiPID, tag string) {
 	out, err := envRun(env, "xdotool", "search", "--pid", uiPID)
 	if err != nil {
@@ -219,8 +227,15 @@ func assertTitle(env []string, uiPID, tag string) {
 		} else if !strings.HasPrefix(n, "MATLAB") {
 			continue
 		}
-		_ = envCmd(env, "xdotool", "set_window", "--name", base+" "+tag, w).Run()
+		setTitle(env, w, base+" "+tag)
 	}
+}
+
+// setTitle writes the window title the way EWMH wants it: _NET_WM_NAME as
+// UTF8_STRING plus WM_NAME (COMPOUND_TEXT), both via xprop.
+func setTitle(env []string, w, title string) {
+	_ = envCmd(env, "xprop", "-id", w, "-f", "_NET_WM_NAME", "8u", "-set", "_NET_WM_NAME", title).Run()
+	_ = envCmd(env, "xprop", "-id", w, "-f", "WM_NAME", "8s", "-set", "WM_NAME", title).Run()
 }
 
 // unhidePass clears the minimized/hidden window-manager state that XWayland
@@ -252,6 +267,87 @@ func unhidePass(env []string, uiPID, tag string) {
 		}
 		time.Sleep(500 * time.Millisecond)
 	}
+}
+
+// unmaximize asks the window manager (EWMH _NET_WM_STATE client message) to
+// un-maximize the UI process's visible windows — GNOME hides the titlebar of
+// maximized windows entirely, so the tag would be set but unrenderable.
+// Needs the tiny wm_state helper (compiled once into the user cache dir);
+// silently skipped without a C compiler.
+func unmaximize(env []string, uiPID string) {
+	helper := wmStateHelper()
+	if helper == "" {
+		return
+	}
+	out, err := envRun(env, "xdotool", "search", "--pid", uiPID)
+	if err != nil {
+		return
+	}
+	for _, w := range strings.Fields(string(out)) {
+		info, _ := envRun(env, "xwininfo", "-id", w)
+		if !strings.Contains(string(info), "Map State: IsViewable") {
+			continue
+		}
+		state, _ := envRun(env, "xprop", "-id", w, "_NET_WM_STATE")
+		if !strings.Contains(string(state), "MAXIMIZED") {
+			continue
+		}
+		_ = envCmd(env, helper, w, "remove", "_NET_WM_STATE_MAXIMIZED_HORZ", "_NET_WM_STATE_MAXIMIZED_VERT").Run()
+	}
+}
+
+const wmStateC = `/* usage: wm_state <winid> <add|remove> <ATOM>... — EWMH _NET_WM_STATE sender */
+#include <X11/Xlib.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+int main(int argc, char **argv) {
+  Display *d = XOpenDisplay(NULL);
+  if (!d || argc < 4) { fprintf(stderr, "usage: wm_state <win> <add|remove> <atom>...\n"); return 1; }
+  Window w = (Window)strtoul(argv[1], NULL, 0);
+  int remove = strcmp(argv[2], "remove") == 0;
+  Atom ns = XInternAtom(d, "_NET_WM_STATE", False);
+  for (int i = 3; i < argc; i++) {
+    XEvent e = {0};
+    e.xclient.type = ClientMessage;
+    e.xclient.window = w;
+    e.xclient.message_type = ns;
+    e.xclient.format = 32;
+    e.xclient.data.l[0] = remove ? 0 : 1;
+    e.xclient.data.l[1] = XInternAtom(d, argv[i], False);
+    e.xclient.data.l[3] = 1;
+    XSendEvent(d, DefaultRootWindow(d), False, SubstructureRedirectMask | SubstructureNotifyMask, &e);
+  }
+  XFlush(d); XCloseDisplay(d); return 0;
+}`
+
+func wmStateHelper() string {
+	dir, err := os.UserCacheDir()
+	if err != nil {
+		return ""
+	}
+	dir = filepath.Join(dir, "matlab-agent")
+	bin := filepath.Join(dir, "wm_state")
+	if st, err := os.Stat(bin); err == nil && st.Size() > 0 {
+		return bin
+	}
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return ""
+	}
+	src := filepath.Join(dir, "wm_state.c")
+	if err := os.WriteFile(src, []byte(wmStateC), 0o644); err != nil {
+		return ""
+	}
+	for _, cc := range []string{"cc", "gcc", "clang"} {
+		if _, err := exec.LookPath(cc); err != nil {
+			continue
+		}
+		c := exec.Command(cc, "-O2", "-o", bin, src, "-lX11")
+		if err := c.Run(); err == nil {
+			return bin
+		}
+	}
+	return ""
 }
 
 func envRun(env []string, name string, args ...string) ([]byte, error) {
