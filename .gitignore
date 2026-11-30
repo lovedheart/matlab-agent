@@ -1,3 +1,8 @@
 bin/
 *.test
 mat
+slprj/
+*.slxc
+*.mex*
+*.asv
+*.mlapp_autobackup
