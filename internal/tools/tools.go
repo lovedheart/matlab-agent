@@ -15,7 +15,7 @@ import (
 // Table is the single registry binding tool names → commands. Absorb an
 // upstream release by adding/removing one row + one file here.
 func Table() []entities.Command {
-	return []entities.Command{
+	cmds := []entities.Command{
 		evaluateMATLABCodeCmd(),
 		checkMATLABCodeCmd(),
 		runMATLABFileCmd(),
@@ -25,7 +25,9 @@ func Table() []entities.Command {
 		startMATLABSessionCmd(),
 		stopMATLABSessionCmd(),
 		evalInMATLABSessionCmd(),
+		simulinkToolsCmd(),
 	}
+	return append(cmds, satkCommands()...)
 }
 
 // AddSessionFlag registers the optional --session flag on exec commands.

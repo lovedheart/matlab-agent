@@ -18,7 +18,7 @@ import (
 	"github.com/lovedheart/matlab-agent/internal/tools"
 )
 
-const version = "0.1.0"
+const version = "0.2.0"
 
 func Execute(argv []string) int {
 	fs := pflag.NewFlagSet("mat", pflag.ContinueOnError)
