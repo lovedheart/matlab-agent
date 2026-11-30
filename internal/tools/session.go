@@ -156,19 +156,23 @@ func annotateDesktopTitle(ctx context.Context, s entities.Session) {
 	}
 	env := displayEnv(display, auth)
 	uiPID := ""
-	// On a private display the tree gate is meaningless (it starts empty);
-	// the watcher catches windows as MATLAB maps them.
-	for !private && actx.Err() == nil && uiPID == "" {
-		if out, err := envRun(actx, env, "pgrep", "-P", strconv.Itoa(pid), "-f", "MATLABWindow"); err == nil && len(bytes.TrimSpace(out)) > 0 {
+	// Gate on a live MATLABWindow child so headless/no-UI sessions exit early
+	// — bounded at 10 s. On a private display the tree starts empty (the
+	// desktop UI is still starting); the watcher catches windows as MATLAB
+	// maps them, so skip the gate there.
+	dctx, dcancel := context.WithTimeout(actx, 10*time.Second)
+	for !private && dctx.Err() == nil && uiPID == "" {
+		if out, err := envRun(dctx, env, "pgrep", "-P", strconv.Itoa(pid), "-f", "MATLABWindow"); err == nil && len(bytes.TrimSpace(out)) > 0 {
 			uiPID = strings.Fields(string(out))[0]
 			break
 		}
 		select {
-		case <-actx.Done():
+		case <-dctx.Done():
 		case <-time.After(500 * time.Millisecond):
 		}
 	}
-	if uiPID == "" {
+	dcancel()
+	if uiPID == "" && !private {
 		return // no desktop UI process (headless, or a UI we cannot address)
 	}
 	tag := fmt.Sprintf("%s (Session ID: %d)", tagMarker, id)
@@ -178,8 +182,11 @@ func annotateDesktopTitle(ctx context.Context, s entities.Session) {
 	// An XWayland/GNOME race can leave a freshly mapped window minimized
 	// (renders without a titlebar). Clear it here only — the watcher must
 	// never activate windows, or a user-minimized window becomes
-	// un-minimizable (focus stealing every cycle).
-	unhidePass(actx, env, pids)
+	// un-minimizable (focus stealing every cycle). Bounded: a WM that
+	// ignores windowactivate must not stall `start` on the full budget.
+	uctx, ucancel := context.WithTimeout(actx, 8*time.Second)
+	unhidePass(uctx, env, pids)
+	ucancel()
 	// GNOME draws no titlebar for maximized windows, so a maximized restore
 	// hides the tag entirely; start every desktop windowed. (Deliberately
 	// discards a saved maximized state.)
@@ -263,10 +270,26 @@ func clearDesktopTitles(ctx context.Context, id int, dir string) {
 		pf := filepath.Join(dir, watcherPIDFile)
 		if b, err := os.ReadFile(pf); err == nil {
 			if wpid, err := strconv.Atoi(strings.TrimSpace(string(b))); err == nil && wpid > 0 {
-				// Guard against pid reuse: only kill a plain shell.
-				if comm, cerr := os.ReadFile("/proc/" + strconv.Itoa(wpid) + "/comm"); cerr == nil {
-					switch strings.TrimSpace(string(comm)) {
-					case "sh", "dash":
+				// Stale pidfiles survive session-dir reuse (NextID recycles
+				// ids, Remove leaves the dir): only kill a process that is
+				// verifiably THIS session's watcher — its cmdline must
+				// contain the sentinel and this session id.
+				if cb, cerr := os.ReadFile("/proc/" + strconv.Itoa(wpid) + "/cmdline"); cerr == nil {
+					cl := string(cb)
+					if strings.Contains(cl, watcherSentinel) && strings.Contains(cl, fmt.Sprintf("(Session ID: %d)", id)) {
+						// Kill the whole group: the watcher is its leader
+						// (setsid), and its in-flight `timeout ... xprop`
+						// children would otherwise tag windows after the
+						// strip loop below.
+						pgid := wpid
+						if st, serr := os.ReadFile("/proc/" + strconv.Itoa(wpid) + "/stat"); serr == nil {
+							if f := strings.Fields(string(st)); len(f) > 4 {
+								if v, verr := strconv.Atoi(f[4]); verr == nil {
+									pgid = v
+								}
+							}
+						}
+						_ = syscall.Kill(-pgid, syscall.SIGKILL)
 						_ = syscall.Kill(wpid, syscall.SIGKILL)
 					}
 				}
@@ -338,13 +361,15 @@ func authCandidates() []string {
 		out = append(out, a)
 	}
 	add(os.Getenv("XAUTHORITY"))
-	if g, err := filepath.Glob(filepath.Join(os.Getenv("XDG_RUNTIME_DIR"), ".mutter-Xwaylandauth.*")); err == nil {
-		sort.Slice(g, func(i, j int) bool {
-			si, sj := fileMTime(g[i]), fileMTime(g[j])
-			return si.After(sj)
-		})
-		for _, a := range g {
-			add(a)
+	if rt := os.Getenv("XDG_RUNTIME_DIR"); rt != "" { // else: never Glob in CWD
+		if g, err := filepath.Glob(filepath.Join(rt, ".mutter-Xwaylandauth.*")); err == nil {
+			sort.Slice(g, func(i, j int) bool { return fileMTime(g[i]).After(fileMTime(g[j])) })
+			for i, a := range g {
+				if i >= 4 {
+					break // a long list of stale cookies must not stretch the probe
+				}
+				add(a)
+			}
 		}
 	}
 	if h, err := os.UserHomeDir(); err == nil {
@@ -373,6 +398,11 @@ var (
 
 func workingDisplay(ctx context.Context) (string, string) {
 	wdOnce.Do(func() {
+		// One overall cap: per-call 2 s probes times displays times auths
+		// could otherwise stall `start` for tens of seconds on wedged
+		// servers or stale cookies.
+		pctx, pcancel := context.WithTimeout(ctx, 6*time.Second)
+		defer pcancel()
 		auths := authCandidates()
 		seen := map[string]bool{}
 		for _, d := range []string{os.Getenv("DISPLAY"), ":0", ":1"} {
@@ -381,10 +411,10 @@ func workingDisplay(ctx context.Context) (string, string) {
 			}
 			seen[d] = true
 			for _, a := range auths {
-				if ctx.Err() != nil {
+				if pctx.Err() != nil {
 					return
 				}
-				cctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+				cctx, cancel := context.WithTimeout(pctx, 2*time.Second)
 				cmd := exec.CommandContext(cctx, "xdotool", "getdisplaygeometry")
 				cmd.Env = displayEnv(d, a)
 				err := cmd.Run()
@@ -610,31 +640,48 @@ func wmStateHelper(ctx context.Context) string {
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return ""
 	}
-	if _, err := os.Stat(filepath.Join(dir, "wm_state.failed")); err == nil {
+	// A remembered failure suppresses retries — but only genuine "no
+	// compiler here" outcomes, and it expires: a build environment can gain
+	// gcc, and a transient failure (killed by the caller's deadline) must
+	// not disable unmaximize forever.
+	if st, err := os.Stat(filepath.Join(dir, "wm_state.failed")); err == nil && time.Since(st.ModTime()) < 24*time.Hour {
 		return ""
 	}
+	_ = os.Remove(filepath.Join(dir, "wm_state.failed"))
 	src := filepath.Join(dir, "wm_state.c")
 	if err := os.WriteFile(src, []byte(wmStateC), 0o600); err != nil {
 		return ""
 	}
-	tmp := bin + ".tmp"
+	var realFailure bool
 	for _, cc := range []string{"cc", "gcc", "clang"} {
 		if _, err := exec.LookPath(cc); err != nil {
 			continue
 		}
+		// Per-process unique temp: two concurrent starts must not feed the
+		// same path to their compilers.
+		out, terr := os.CreateTemp(dir, "wm_state-*")
+		if terr != nil {
+			return ""
+		}
+		tmp := out.Name()
+		_ = out.Close()
 		cctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 		c := exec.CommandContext(cctx, cc, "-O2", "-o", tmp, src, "-lX11")
 		err := c.Run()
 		cancel()
-		if err != nil {
-			continue
+		ee, ran := err.(*exec.ExitError)
+		if err == nil {
+			if err := os.Chmod(tmp, 0o755); err == nil && os.Rename(tmp, bin) == nil {
+				return bin
+			}
+		} else if ran && ee.ExitCode() != -1 { // compiler ran and genuinely failed (missing X headers)
+			realFailure = true
 		}
-		if err := os.Chmod(tmp, 0o755); err == nil && os.Rename(tmp, bin) == nil {
-			return bin
-		}
+		_ = os.Remove(tmp)
 	}
-	_ = os.Remove(tmp)
-	_ = os.WriteFile(filepath.Join(dir, "wm_state.failed"), []byte("no usable C compiler for wm_state\n"), 0o600)
+	if realFailure && ctx.Err() == nil {
+		_ = os.WriteFile(filepath.Join(dir, "wm_state.failed"), []byte("wm_state compile failed\n"), 0o600)
+	}
 	return ""
 }
 
