@@ -96,6 +96,56 @@ func TestLoadSATKToolsPicksHighestVersion(t *testing.T) {
 	}
 }
 
+func TestSATKCommandsRejectReservedArgNames(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "tools.json")
+	// An ordered arg named "session" would collide with the CLI's own
+	// --session flag: pflag panics on redefinition, and pflag's
+	// last-one-wins would let a tool arg silently steer session selection.
+	content := `{"tools":[{"name":"bad_session","inputSchema":{"properties":{"session":{"type":"string"}}}},{"name":"ok_tool","inputSchema":{"properties":{"model":{"type":"string"}}}}],"signatures":{"bad_session":{"function":"f","input":{"order":["session"]}},"ok_tool":{"function":"g","input":{"order":["model"]}}}}`
+	if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("MATLAB_SATK_TOOLS_FILE", path)
+	cmds := satkCommands()
+	if len(cmds) != 1 || cmds[0].Name != "ok_tool" {
+		t.Fatalf("reserved-arg tool must be skipped, got %+v", cmds)
+	}
+}
+
+func TestSATKAssemblerIntegerAndNumberFormats(t *testing.T) {
+	fs := pflag.NewFlagSet("x", pflag.ContinueOnError)
+	fs.String("n", "", "")
+	fs.String("i", "", "")
+	fs.Set("n", "2.50")
+	fs.Set("i", "7")
+	code, err := assembleSATKCall("f", []string{"n", "i"}, map[string]string{"n": "number", "i": "integer"}, fs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if code != "f(2.5, 7)" {
+		t.Errorf("got %s want f(2.5, 7)", code)
+	}
+	fs.Set("i", "7.5")
+	if _, err := assembleSATKCall("f", []string{"i"}, map[string]string{"i": "integer"}, fs); err == nil {
+		t.Error("non-integral integer arg must be rejected")
+	}
+}
+
+func TestSATKCommandsSkipNamelessTool(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "tools.json")
+	content := `{"tools":[{"name":"","inputSchema":{"properties":{"model":{"type":"string"}}}},{"name":"also_ok","inputSchema":{"properties":{"model":{"type":"string"}}}}],"signatures":{"":{"function":"f","input":{"order":["model"]}},"also_ok":{"function":"g","input":{"order":["model"]}}}}`
+	if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("MATLAB_SATK_TOOLS_FILE", path)
+	cmds := satkCommands()
+	if len(cmds) != 1 || cmds[0].Name != "also_ok" {
+		t.Fatalf("nameless tool must be skipped, got %+v", cmds)
+	}
+}
+
 func TestLoadSATKToolsAbsent(t *testing.T) {
 	t.Setenv("HOME", t.TempDir())
 	t.Setenv("MATLAB_SATK_TOOLS_FILE", "")
@@ -111,5 +161,14 @@ func TestLoadSATKToolsAbsent(t *testing.T) {
 	}
 	if !found {
 		t.Fatal("simulink_tools missing from static Table")
+	}
+}
+
+func TestSATKAssemblerRejectsNonFinite(t *testing.T) {
+	fs := pflag.NewFlagSet("x", pflag.ContinueOnError)
+	fs.String("n", "", "")
+	fs.Set("n", "1e400") // ParseFloat → +Inf
+	if _, err := assembleSATKCall("f", []string{"n"}, map[string]string{"n": "number"}, fs); err == nil {
+		t.Error("overflowing numeric arg must be rejected")
 	}
 }

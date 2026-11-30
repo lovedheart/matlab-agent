@@ -10,8 +10,10 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -23,15 +25,15 @@ import (
 )
 
 type satkToolsFile struct {
-	Tools      []satkTool           `json:"tools"`
-	Signatures map[string]satkSig   `json:"signatures"`
+	Tools      []satkTool         `json:"tools"`
+	Signatures map[string]satkSig `json:"signatures"`
 }
 
 type satkTool struct {
-	Name        string          `json:"name"`
-	Title       string          `json:"title"`
-	Description string          `json:"description"`
-	Annotations map[string]any  `json:"annotations"`
+	Name        string         `json:"name"`
+	Title       string         `json:"title"`
+	Description string         `json:"description"`
+	Annotations map[string]any `json:"annotations"`
 	InputSchema struct {
 		Properties map[string]struct {
 			Type        string `json:"type"`
@@ -118,13 +120,31 @@ func satkCommands() []entities.Command {
 	cmds := make([]entities.Command, 0, len(tf.Tools))
 	for _, t := range tf.Tools {
 		sig, has := tf.Signatures[t.Name]
-		if !has || t.Name == "session" {
+		if !has || t.Name == "session" || !validSATKName(t.Name) {
+			continue
+		}
+		// A tool arg named session/session_id would collide with the
+		// --session flag (pflag panics on redefinition) — refuse the tool.
+		if hasReservedArg(sig.Input.Order) {
 			continue
 		}
 		cmds = append(cmds, satkToolCmd(t, sig))
 	}
 	return cmds
 }
+
+func hasReservedArg(order []string) bool {
+	for _, k := range order {
+		if k == "session" || k == "session_id" {
+			return true
+		}
+	}
+	return false
+}
+
+var satkNameRe = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
+
+func validSATKName(s string) bool { return satkNameRe.MatchString(s) }
 
 func satkToolCmd(t satkTool, sig satkSig) entities.Command {
 	return entities.Command{
@@ -192,7 +212,17 @@ func assembleSATKCall(function string, order []string, types map[string]string, 
 			if err != nil {
 				return "", fmt.Errorf("%w: --%s expects a number", entities.ErrUsage, p)
 			}
+			// JSON (upstream's only source) cannot carry NaN/±Inf; a string
+			// that parses to one (e.g. "1e400" → +Inf) must not %g-print as
+			// "+Inf" into the MATLAB call.
+			if math.IsNaN(f) || math.IsInf(f, 0) {
+				return "", fmt.Errorf("%w: --%s: non-finite number", entities.ErrUsage, p)
+			}
 			if argType == "integer" {
+				// Mirror upstream assembler.go: whole numbers only, int64 range.
+				if f != math.Trunc(f) || f > math.MaxInt64 || f < math.MinInt64 {
+					return "", fmt.Errorf("%w: --%s: integer value %g is not a whole number in range", entities.ErrUsage, p, f)
+				}
 				parts = append(parts, strconv.FormatInt(int64(f), 10))
 			} else {
 				parts = append(parts, fmt.Sprintf("%g", f))

@@ -10,6 +10,7 @@
 package session
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"crypto/rsa"
@@ -148,7 +149,7 @@ func (m *Manager) Start(ctx context.Context, req entities.StartSessionRequest) (
 	if timeout <= 0 {
 		timeout = int(startupBuffer / time.Second)
 	}
-	port, _, err := waitForConnector(ctx, dir, timeout)
+	port, _, err := waitForConnector(ctx, dir, timeout, pid)
 	if err != nil {
 		_ = syscall.Kill(pid, syscall.SIGKILL)
 		os.RemoveAll(dir)
@@ -330,37 +331,60 @@ func startupFlags(showDesktop bool) []string {
 }
 
 // waitForConnector polls connector.securePort / cert.pem, surfacing MATLAB
-// startup errors early (upstream directory.go behaviour).
-func waitForConnector(ctx context.Context, dir string, timeoutSecs int) (string, []byte, error) {
+// startup errors early (upstream directory.go behaviour). pid makes a death
+// between "port file written" and "listener bound" fail fast instead of
+// burning the full startup timeout.
+func waitForConnector(ctx context.Context, dir string, timeoutSecs, pid int) (string, []byte, error) {
 	timeout := time.Duration(timeoutSecs) * time.Second
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	portFile := filepath.Join(dir, "connector.securePort")
 	certFile := filepath.Join(dir, "cert.pem")
 	errFile := filepath.Join(dir, "mcp_startup_error.txt")
+	dialer := net.Dialer{Timeout: 500 * time.Millisecond}
 
 	for {
 		if data, err := os.ReadFile(errFile); err == nil {
 			return "", nil, fmt.Errorf("MATLAB startup failed: %s", firstLine(string(data)))
+		}
+		if !alive(pid) {
+			return "", nil, fmt.Errorf("MATLAB (pid %d) exited before the connector came up: %s", pid, lastLines(filepath.Join(dir, "matlab_stderr.log"), 4))
 		}
 		portData, perr := os.ReadFile(portFile)
 		certData, cerr := os.ReadFile(certFile)
 		if perr == nil && cerr == nil && strings.TrimSpace(string(portData)) != "" && len(certData) > 0 {
 			port := strings.TrimSpace(string(portData))
 			// MATLAB writes connector.securePort before the HTTPS
-			// listener binds; dial-probe so callers never see
-			// connection-refused on the first eval after start.
-			if conn, derr := net.DialTimeout("tcp", "127.0.0.1:"+port, 500*time.Millisecond); derr == nil {
+			// listener binds; dial-probe (ctx-aware, and on the same
+			// "localhost" the connector client will dial, so a
+			// single-family bind probes identically) so callers
+			// never see connection-refused on the first eval.
+			if conn, derr := dialer.DialContext(ctx, "tcp", net.JoinHostPort("localhost", port)); derr == nil {
 				conn.Close()
 				return port, certData, nil
 			}
 		}
 		select {
 		case <-ctx.Done():
-			return "", nil, fmt.Errorf("timed out after %ds waiting for MATLAB connector (see %s)", timeoutSecs, filepath.Join(dir, "matlab_stderr.log"))
+			// Start() deletes this dir on failure, so quote the stderr
+			// log's tail now — pointing at a path about to vanish helps no one.
+			return "", nil, fmt.Errorf("timed out after %ds waiting for MATLAB connector; stderr tail: %s", timeoutSecs, lastLines(filepath.Join(dir, "matlab_stderr.log"), 4))
 		case <-time.After(pollInterval):
 		}
 	}
+}
+
+// lastLines returns up to n trailing lines of a file, or a placeholder.
+func lastLines(path string, n int) string {
+	data, err := os.ReadFile(path)
+	if err != nil || len(bytes.TrimSpace(data)) == 0 {
+		return "(no stderr log)"
+	}
+	lines := strings.Split(strings.TrimRight(string(data), "\n"), "\n")
+	if len(lines) > n {
+		lines = lines[len(lines)-n:]
+	}
+	return strings.Join(lines, " | ")
 }
 
 func firstLine(s string) string {
@@ -390,12 +414,12 @@ func generateSelfSignedCert(certFile, keyFile string) error {
 		return err
 	}
 	tmpl := x509.Certificate{
-		SerialNumber: big.NewInt(1),
-		Subject:      pkix.Name{CommonName: "matlab-agent"},
-		NotBefore:    time.Now().Add(-time.Hour),
-		NotAfter:     time.Now().Add(10 * 365 * 24 * time.Hour),
-		KeyUsage:     x509.KeyUsageDigitalSignature | x509.KeyUsageKeyEncipherment | x509.KeyUsageCertSign,
-		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+		SerialNumber:          big.NewInt(1),
+		Subject:               pkix.Name{CommonName: "matlab-agent"},
+		NotBefore:             time.Now().Add(-time.Hour),
+		NotAfter:              time.Now().Add(10 * 365 * 24 * time.Hour),
+		KeyUsage:              x509.KeyUsageDigitalSignature | x509.KeyUsageKeyEncipherment | x509.KeyUsageCertSign,
+		ExtKeyUsage:           []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
 		BasicConstraintsValid: true,
 		IsCA:                  true,
 		DNSNames:              []string{"localhost"},
@@ -418,5 +442,3 @@ func generateSelfSignedCert(certFile, keyFile string) error {
 	}
 	return write(keyFile, &pem.Block{Type: "RSA PRIVATE KEY", Bytes: x509.MarshalPKCS1PrivateKey(key)})
 }
-
-
