@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/spf13/pflag"
@@ -109,42 +110,112 @@ func startMATLABSessionCmd() entities.Command {
 // desktop sessions are tellable apart. R2026b renders the desktop chrome in
 // a separate MATLABWindow child process (the compute process's own AWT sees
 // zero frames, so there is no in-eval hook); we find that child and set its
-// window names over X11/XWayland via xdotool. Best-effort: no DISPLAY, no
+// window names over X11/XWayland via xdotool. The UI rewrites the title on
+// its own (layout/license/model events), so a detached watcher re-asserts
+// the tag until the session's MATLAB exits. Best-effort: no DISPLAY, no
 // xdotool, or a pure-Wayland UI degrades to a silent no-op.
 func annotateDesktopTitle(id, pid int) {
-	if os.Getenv("DISPLAY") == "" {
-		return
+	display := workingDisplay()
+	if display == "" {
+		return // no usable X11 display (headless or pure Wayland)
 	}
 	if _, err := exec.LookPath("xdotool"); err != nil {
 		return
 	}
+	env := append(os.Environ(), "DISPLAY="+display)
+	uiPID := ""
 	deadline := time.Now().Add(20 * time.Second)
-	child := ""
-	for child == "" && time.Now().Before(deadline) {
+	for uiPID == "" && time.Now().Before(deadline) {
 		if out, err := exec.Command("pgrep", "-P", strconv.Itoa(pid), "-f", "MATLABWindow").Output(); err == nil && len(bytes.TrimSpace(out)) > 0 {
-			child = strings.Fields(string(out))[0]
+			uiPID = strings.Fields(string(out))[0]
 			break
 		}
 		time.Sleep(500 * time.Millisecond)
 	}
-	if child == "" {
-		return // no desktop UI process (e.g. headless, or Wayland-native UI)
+	if uiPID == "" {
+		return // no desktop UI process (headless, or a UI we cannot address)
 	}
-	tag := fmt.Sprintf("  |  Session ID: s%d", id)
-	for time.Now().Before(deadline) {
-		out, err := exec.Command("xdotool", "search", "--pid", child, "--name", "^MATLAB").Output()
-		if err == nil && strings.TrimSpace(string(out)) != "" {
-			for _, w := range strings.Fields(string(out)) {
-				name, err := exec.Command("xdotool", "getwindowname", w).Output()
-				if err != nil || strings.Contains(string(name), "Session ID:") {
-					continue
-				}
-				_ = exec.Command("xdotool", "set_window", "--name", strings.TrimSpace(string(name))+tag, w).Run()
-			}
-			return
+	tag := fmt.Sprintf("| Connected to Agent (Session ID: %d)", id)
+	// One synchronous pass so the title is right when `start` returns...
+	assertTitle(env, uiPID, tag)
+	// ...then a detached re-assert loop: the desktop rewrites its own title,
+	// and this process (mat) is about to exit. Exits with the MATLAB session.
+	// Base title = everything before the first " | " (both old and new tag
+	// formats appended after one).
+	script := fmt.Sprintf(`tag=%q
+while kill -0 %d 2>/dev/null; do
+  for w in $(xdotool search --pid %s 2>/dev/null); do
+    n=$(xdotool getwindowname "$w" 2>/dev/null) || continue
+    case "$n" in
+      *"Connected to Agent"*) continue ;;
+      MATLAB*) xdotool set_window --name "${n%% | *} $tag" "$w" 2>/dev/null ;;
+    esac
+  done
+  sleep 5
+done`, tag, pid, uiPID)
+	cmd := exec.Command("sh", "-c", script)
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
+	cmd.Env = env
+	cmd.Stdout, cmd.Stderr, cmd.Stdin = nil, nil, nil
+	_ = cmd.Start() // orphaned by design; reaped when it exits with MATLAB
+}
+
+// workingDisplay returns an X11 DISPLAY that xdotool can actually open —
+// desktop environments export values (e.g. the Wayland socket name) that
+// XClient apps reject. Empty when none works.
+func workingDisplay() string {
+	seen := map[string]bool{}
+	for _, d := range []string{os.Getenv("DISPLAY"), ":0", ":1"} {
+		if d == "" || seen[d] {
+			continue
 		}
-		time.Sleep(500 * time.Millisecond)
+		seen[d] = true
+		cmd := exec.Command("xdotool", "getdisplaygeometry")
+		cmd.Env = append(os.Environ(), "DISPLAY="+d)
+		if err := cmd.Run(); err == nil {
+			return d
+		}
 	}
+	return ""
+}
+
+// assertTitle tags every MATLAB-titled window of the UI process that does
+// not yet carry the tag; a previously appended tag (" | ...") is replaced,
+// never doubled.
+func assertTitle(env []string, uiPID, tag string) {
+	out, err := envRun(env, "xdotool", "search", "--pid", uiPID)
+	if err != nil {
+		return
+	}
+	for _, w := range strings.Fields(string(out)) {
+		name, err := envRun(env, "xdotool", "getwindowname", w)
+		if err != nil {
+			continue
+		}
+		n := strings.TrimRight(string(name), "\n")
+		if strings.Contains(n, "Connected to Agent") {
+			continue
+		}
+		base := n
+		if i := strings.Index(n, " | "); i >= 0 {
+			base = strings.TrimRight(n[:i], " ") // older "| Session ID:" tag
+		} else if !strings.HasPrefix(n, "MATLAB") {
+			continue
+		}
+		_ = envCmd(env, "xdotool", "set_window", "--name", base+" "+tag, w).Run()
+	}
+}
+
+func envRun(env []string, name string, args ...string) ([]byte, error) {
+	cmd := exec.Command(name, args...)
+	cmd.Env = env
+	return cmd.Output()
+}
+
+func envCmd(env []string, name string, args ...string) *exec.Cmd {
+	cmd := exec.Command(name, args...)
+	cmd.Env = env
+	return cmd
 }
 
 // PROVENANCE: stop_matlab_session — upstream tools/multisession/
