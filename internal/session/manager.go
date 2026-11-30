@@ -346,7 +346,14 @@ func waitForConnector(ctx context.Context, dir string, timeoutSecs int) (string,
 		portData, perr := os.ReadFile(portFile)
 		certData, cerr := os.ReadFile(certFile)
 		if perr == nil && cerr == nil && strings.TrimSpace(string(portData)) != "" && len(certData) > 0 {
-			return strings.TrimSpace(string(portData)), certData, nil
+			port := strings.TrimSpace(string(portData))
+			// MATLAB writes connector.securePort before the HTTPS
+			// listener binds; dial-probe so callers never see
+			// connection-refused on the first eval after start.
+			if conn, derr := net.DialTimeout("tcp", "127.0.0.1:"+port, 500*time.Millisecond); derr == nil {
+				conn.Close()
+				return port, certData, nil
+			}
 		}
 		select {
 		case <-ctx.Done():
