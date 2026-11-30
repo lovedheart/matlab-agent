@@ -46,6 +46,9 @@ func Execute(argv []string) int {
 		return 3
 	}
 	d := &entities.Deps{Manager: mgr, Out: out}
+	// Desktop title cleanup runs inside Stop while the session row (the
+	// id-ownership proof) still exists.
+	mgr.PreStopCleanup = tools.StopDesktopTitles
 
 	if len(rest) == 0 || rest[0] == "help" || *helpFlag {
 		usage(os.Stdout)

@@ -34,8 +34,14 @@ func TestRegistryAddRemoveList(t *testing.T) {
 	if len(ss) != 2 || ss[0].State != entities.StateRunning || ss[1].State != entities.StateStopped {
 		t.Fatalf("unexpected: %+v", ss)
 	}
-	if id, _ := r.NextID(); id != 3 {
-		t.Fatalf("NextID = %d", id)
+	if _, err := r.Claim(entities.Session{}); err != nil { // provisional s3
+		t.Fatal(err)
+	}
+	if ss, _ := r.All(); len(ss) != 3 || ss[2].ID != 3 || ss[2].Dir != r.SessionDir(3) || ss[2].PID != 0 {
+		t.Fatalf("Claim = %+v", ss)
+	}
+	if err := r.Remove(3); err != nil {
+		t.Fatal(err)
 	}
 	if err := r.Remove(1); err != nil {
 		t.Fatal(err)
@@ -79,5 +85,44 @@ func TestRegistryCorrupt(t *testing.T) {
 	}
 	if _, err := r.All(); err == nil {
 		t.Fatal("expected corrupt error")
+	}
+}
+
+func TestClaimConcurrentDistinctIDs(t *testing.T) {
+	// Round-12 F3: allocation+insert must be one flock'd step or two
+	// starts share an id (duplicate rows, and cross-purged dirs).
+	_ = tempRegistry(t) // point MATLAB_AGENT_HOME at a temp dir
+	const n = 8
+	var wg sync.WaitGroup
+	ids := make(chan int, n)
+	for i := 0; i < n; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			// Distinct Registry values exercise distinct lock fds.
+			rr, err := OpenRegistry()
+			if err != nil {
+				t.Error(err)
+				return
+			}
+			claimed, err := rr.Claim(entities.Session{})
+			if err != nil {
+				t.Error(err)
+				return
+			}
+			ids <- claimed
+		}()
+	}
+	wg.Wait()
+	close(ids)
+	seen := map[int]bool{}
+	for id := range ids {
+		if seen[id] {
+			t.Fatalf("duplicate id %d claimed concurrently", id)
+		}
+		seen[id] = true
+	}
+	if len(seen) != n {
+		t.Fatalf("claimed %d of %d", len(seen), n)
 	}
 }

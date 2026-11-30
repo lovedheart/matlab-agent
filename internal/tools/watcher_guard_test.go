@@ -66,8 +66,11 @@ func TestProcIsWatcherAnchoring(t *testing.T) {
 	if procIsWatcher(cmd.Process.Pid, watcherSentinel, sid) {
 		t.Fatal("bystander with both strings in one arg passed the guard")
 	}
-	// The real watcher shape: first script line is the sentinel.
-	w := exec.Command("sh", "-c", fmt.Sprintf("%s (Session ID: 7)\nsleep 30\n", watcherSentinel))
+	// The real watcher shape: first script line is the sentinel. The
+	// trailing `:` keeps dash from tail-exec'ing `sleep` away on shells
+	// where that optimization applies (the real watcher's last command is
+	// inside a while loop, so it is immune).
+	w := exec.Command("sh", "-c", fmt.Sprintf("%s (Session ID: 7)\nsleep 30\n:\n", watcherSentinel))
 	w.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
 	if err := w.Start(); err != nil {
 		t.Fatal(err)

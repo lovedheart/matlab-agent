@@ -149,19 +149,35 @@ func (r *Registry) All() ([]entities.Session, error) {
 	return ss, nil
 }
 
-// NextID = 1 + max existing id.
-func (r *Registry) NextID() (int, error) {
-	ss, err := r.load()
-	if err != nil {
-		return 0, err
-	}
-	max := 0
-	for _, s := range ss {
-		if s.ID > max {
-			max = s.ID
+// Claim atomically allocates the next id (holding the flock across
+// compute+insert, unlike a separate NextID+Add which two concurrent
+// `mat start` processes can both win) and inserts a provisional row with
+// PID 0. The row proves the id/dir belongs to an in-flight start until the
+// real row replaces it via Promote, or Start's cleanup deletes it.
+func (r *Registry) Claim(s entities.Session) (int, error) {
+	var id int
+	err := r.withLock(func() error {
+		ss, err := r.load()
+		if err != nil {
+			return err
 		}
-	}
-	return max + 1, nil
+		max := 0
+		for _, x := range ss {
+			if x.ID > max {
+				max = x.ID
+			}
+		}
+		id = max + 1
+		s.ID = id
+		s.Dir = r.SessionDir(s.ID)
+		return r.save(append(ss, s))
+	})
+	return id, err
+}
+
+// Promote fills in the claimed provisional row for id.
+func (r *Registry) Promote(id int, fn func(*entities.Session)) error {
+	return r.Update(id, fn)
 }
 
 func alive(pid int) bool {

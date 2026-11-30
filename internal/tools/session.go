@@ -294,6 +294,14 @@ func procPGID(pid int) int {
 // "<tagMarker> (Session ID: <n>)".
 const tagMarker = "| Connected to Agent"
 
+// StopDesktopTitles strips "(Session ID: n)" window titles and kills the
+// title watcher when a desktop session ends. Assign to
+// session.Manager.PreStopCleanup so it runs while the session row — the
+// id-ownership proof — still exists.
+func StopDesktopTitles(ctx context.Context, id int, dir string) {
+	clearDesktopTitles(ctx, id, dir)
+}
+
 // clearDesktopTitles strips this session's title tags and kills its (possibly
 // orphaned) title watcher on stop, so no tag outlives the session. Windows
 // are matched by title, not pid: MATLABWindow children can outlive the
@@ -307,8 +315,9 @@ func clearDesktopTitles(ctx context.Context, id int, dir string) {
 		pf := filepath.Join(dir, watcherPIDFile)
 		if b, err := os.ReadFile(pf); err == nil {
 			if wpid, err := strconv.Atoi(strings.TrimSpace(string(b))); err == nil && wpid > 0 {
-				// Stale pidfiles survive session-dir reuse (NextID recycles
-				// ids, Remove leaves the dir): only kill a process that is
+				// Stale pidfiles survive session-dir reuse (ids recycle
+				// once a row is removed, Remove leaves no dir now but
+				// crashes can): only kill a process that is
 				// verifiably THIS session's watcher.
 				if procIsWatcher(wpid, watcherSentinel, fmt.Sprintf("(Session ID: %d)", id)) {
 					// Group-kill (watcher is its setsid'd leader, so its
@@ -676,7 +685,21 @@ func wmStateHelper(ctx context.Context) string {
 	if st, err := os.Stat(filepath.Join(dir, "wm_state.failed")); err == nil && time.Since(st.ModTime()) < 24*time.Hour {
 		return ""
 	}
+	// PATH-relative outcome: short TTL by design (see writer below).
+	if st, err := os.Stat(filepath.Join(dir, "wm_state.nocc")); err == nil && time.Since(st.ModTime()) < 10*time.Minute {
+		return ""
+	}
 	_ = os.Remove(filepath.Join(dir, "wm_state.failed"))
+	// GC leftovers of killed compiles; only stale ones, so a concurrent
+	// start's in-flight temps (seconds old) are never yanked.
+	if old, gerr := filepath.Glob(filepath.Join(dir, "wm_state-*")); gerr == nil {
+		for _, f := range old {
+			if fi, serr := os.Stat(f); serr == nil && time.Since(fi.ModTime()) > time.Hour {
+				_ = os.Remove(f)
+			}
+		}
+	}
+	_ = os.Remove(filepath.Join(dir, "wm_state.c")) // pre-unique-temp legacy name
 	// Unique source path too: two concurrent starts must not let one
 	// compiler read the .c while the other rewrites it.
 	sf, err := os.CreateTemp(dir, "wm_state-*.c")
@@ -720,11 +743,17 @@ func wmStateHelper(ctx context.Context) string {
 		_ = os.Remove(tmp)
 	}
 	_ = os.Remove(src)
-	// Remember only durable outcomes: no compiler installed at all, or one
-	// that ran and failed (missing X dev headers). A ctx-killed probe is
-	// transient and must not latch.
-	if (realFailure || noCompiler) && ctx.Err() == nil {
-		_ = os.WriteFile(filepath.Join(dir, "wm_state.failed"), []byte("wm_state compile unavailable\n"), 0o600)
+	// Remember outcomes with the right lifetime. "Compiler ran and failed"
+	// (missing X headers) is a durable property of this machine: 24 h.
+	// "No compiler visible" is only a property of THIS process's PATH — a
+	// systemd/CI run with a stripped PATH must not silence the desktop
+	// unmaximize pass on a machine that has gcc, so that marker expires in
+	// minutes. A ctx-killed probe is transient and latches nothing.
+	if realFailure && ctx.Err() == nil {
+		_ = os.WriteFile(filepath.Join(dir, "wm_state.failed"), []byte("wm_state compile failed\n"), 0o600)
+	}
+	if noCompiler && ctx.Err() == nil {
+		_ = os.WriteFile(filepath.Join(dir, "wm_state.nocc"), []byte("no compiler on PATH\n"), 0o600)
 	}
 	return ""
 }
@@ -761,13 +790,8 @@ func stopMATLABSessionCmd() entities.Command {
 				return err
 			}
 			start := time.Now()
-			dir, _ := d.Manager.SessionDir(id)
 			if err := d.Manager.Stop(ctx, id); err != nil {
 				return err
-			}
-			clearDesktopTitles(ctx, id, dir)
-			if dir != "" {
-				_ = os.RemoveAll(dir) // session over: purge reusable state
 			}
 			d.Out.Result(
 				map[string]any{"response_text": fmt.Sprintf("MATLAB session s%d stopped", id)},

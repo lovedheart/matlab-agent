@@ -25,6 +25,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -42,10 +43,22 @@ const startupCode = "sessionPath = getenv('MW_MCP_SESSION_DIR');addpath(fullfile
 const (
 	pollInterval  = 500 * time.Millisecond
 	startupBuffer = 90 * time.Second
+
+	// maxStartTimeoutSecs bounds every start budget; orphanSweepGrace (>=
+	// the bound plus slack) is how long doctor --prune leaves a
+	// row-less or provisional s<n>/ dir alone, so a session mid-boot is
+	// never purged by a concurrent maintenance run.
+	maxStartTimeoutSecs = 3600
+	orphanSweepGrace    = 2 * time.Hour
 )
 
 type Manager struct {
 	reg *Registry
+	// PreStopCleanup runs inside Stop after the process is confirmed
+	// gone but BEFORE the registry row is removed — while the id is still
+	// owned and cannot be recycled under the cleanup. tools wires the
+	// desktop-title strip here.
+	PreStopCleanup func(ctx context.Context, id int, dir string)
 }
 
 func NewManager() (*Manager, error) {
@@ -58,7 +71,7 @@ func NewManager() (*Manager, error) {
 
 // ---- lifecycle ----
 
-func (m *Manager) Start(ctx context.Context, req entities.StartSessionRequest) (entities.Session, error) {
+func (m *Manager) Start(ctx context.Context, req entities.StartSessionRequest) (sess entities.Session, err error) {
 	root := req.MATLABRoot
 	if root == "" {
 		envs, err := matlab.Discover()
@@ -72,15 +85,35 @@ func (m *Manager) Start(ctx context.Context, req entities.StartSessionRequest) (
 		return entities.Session{}, fmt.Errorf("MATLAB executable not found under %s", root)
 	}
 
-	id, err := m.reg.NextID()
+	// Claim the id atomically (compute+insert under one flock): separate
+	// NextID+Add calls let two concurrent starts pick the same id. The
+	// provisional row (PID 0) also proves the dir belongs to an in-flight
+	// start, so doctor --prune's orphan sweep never wipes a booting
+	// session's certs/port.
+	prov := entities.Session{
+		StartedAt:   time.Now().UTC().Format(time.RFC3339),
+		MATLABRoot:  root,
+		ShowDesktop: req.ShowDesktop,
+	}
+	id, err := m.reg.Claim(prov)
 	if err != nil {
-		return entities.Session{}, fmt.Errorf("next session id: %w", err)
+		return entities.Session{}, fmt.Errorf("claim session id: %w", err)
 	}
 	dir := m.reg.SessionDir(id)
-	// NextID recycles ids and Remove left the dir: purge stale state
+	// On any failure the claimed id and its dir are ours to release; the
+	// success path leaves the promoted row in place.
+	defer func() {
+		if err != nil {
+			_ = m.reg.Remove(id)
+			_ = os.RemoveAll(dir)
+		}
+	}()
+	// The id may be recycled from an older session; purge leftover state
 	// (connector.securePort, mcp_startup_error.txt, certs, watcher pidfile)
 	// so waitForConnector can never observe the PREVIOUS session's files.
-	_ = os.RemoveAll(dir)
+	if err := os.RemoveAll(dir); err != nil {
+		return entities.Session{}, fmt.Errorf("clear stale session dir %s: %w", dir, err)
+	}
 	if err := os.MkdirAll(filepath.Join(dir, "assets"), 0o700); err != nil {
 		return entities.Session{}, err
 	}
@@ -149,16 +182,23 @@ func (m *Manager) Start(ctx context.Context, req entities.StartSessionRequest) (
 	}
 	pid := cmd.Process.Pid
 	go func() { _ = cmd.Wait() }() // reap; process otherwise orphaned by setsid
+	// Fill the PID into the provisional row so Doctor/Prune judge this
+	// boot by process liveness instead of the pid-0 provisional rule.
+	_ = m.reg.Update(id, func(s *entities.Session) { s.PID = pid })
 
 	timeout := req.TimeoutSecs
 	if timeout <= 0 {
 		timeout = int(startupBuffer / time.Second)
 	}
+	if timeout > maxStartTimeoutSecs {
+		// The prune sweep's grace for provisional rows is only sound while
+		// start budgets are bounded.
+		timeout = maxStartTimeoutSecs
+	}
 	port, _, err := waitForConnector(ctx, dir, timeout, pid)
 	if err != nil {
 		_ = syscall.Kill(pid, syscall.SIGKILL)
-		os.RemoveAll(dir)
-		return entities.Session{}, err
+		return entities.Session{}, err // deferred cleanup releases row+dir
 	}
 
 	s := entities.Session{
@@ -174,7 +214,7 @@ func (m *Manager) Start(ctx context.Context, req entities.StartSessionRequest) (
 		ShowDesktop: req.ShowDesktop,
 		State:       entities.StateRunning,
 	}
-	if err := m.reg.Add(s); err != nil {
+	if err := m.reg.Promote(id, func(cur *entities.Session) { *cur = s }); err != nil {
 		return s, err
 	}
 	return s, nil
@@ -199,6 +239,15 @@ func (m *Manager) Stop(ctx context.Context, id int) error {
 		if alive(s.PID) {
 			return fmt.Errorf("session s%d (pid %d) did not exit", id, s.PID)
 		}
+	}
+	// Cleanup while the row still exists: an id freed by Remove below is
+	// immediately recyclable by a concurrent Start, and the title strip +
+	// watcher kill key on "(Session ID: n)".
+	if m.PreStopCleanup != nil {
+		m.PreStopCleanup(ctx, id, s.Dir)
+	}
+	if s.Dir != "" {
+		_ = os.RemoveAll(s.Dir) // session over: purge reusable state
 	}
 	return m.reg.Remove(id)
 }
@@ -267,15 +316,6 @@ func (m *Manager) DefaultClient() (entities.SessionClient, entities.Session, err
 	return c, s, err
 }
 
-// SessionDir returns the state directory recorded for a registered session.
-func (m *Manager) SessionDir(id int) (string, error) {
-	s, err := m.get(id)
-	if err != nil {
-		return "", err
-	}
-	return s.Dir, nil
-}
-
 // ResolveSessionID interprets a --session value ("s2" / "2").
 func (m *Manager) ResolveSessionID(v string) (int, error) {
 	v = strings.TrimPrefix(strings.TrimSpace(v), "s")
@@ -293,6 +333,15 @@ func (m *Manager) Doctor() (pruned []int, matlabs []entities.Session, err error)
 		return nil, nil, err
 	}
 	for _, s := range ss {
+		if s.PID <= 0 {
+			// Provisional row of an in-flight (or crashed mid-claim) start:
+			// fresh ones are neither prunable nor live MATLABs; stale ones
+			// are crash residue to reclaim.
+			if fi, serr := os.Stat(s.Dir); serr != nil || time.Since(fi.ModTime()) > orphanSweepGrace {
+				pruned = append(pruned, s.ID)
+			}
+			continue
+		}
 		if !alive(s.PID) {
 			pruned = append(pruned, s.ID)
 		} else {
@@ -314,20 +363,35 @@ func (m *Manager) Prune() error {
 		}
 		_ = os.RemoveAll(dir) // registry entry gone; nothing may reuse these files
 	}
-	// Orphan dirs (stop/prune interrupted mid-way leave a dir with no
-	// registry row): sweep any sessions/s<n> not backed by a live entry.
-	live := map[string]bool{}
-	if ss, err := m.reg.All(); err == nil {
-		for _, s := range ss {
-			live[filepath.Base(m.reg.SessionDir(s.ID))] = true
-		}
+	// Row-less orphan dirs (crash between id claim and dir creation, or
+	// an interrupted stop before cleanup moved into Stop). Safe now: every
+	// in-flight start holds a provisional row, and the grace period
+	// protects anything younger than a bounded start budget. Only the
+	// registry's own `s<digits>` naming is touched — never e.g. `scratch`.
+	ss, err := m.reg.All()
+	if err != nil {
+		return err
 	}
-	if es, err := os.ReadDir(m.reg.SessionsDir()); err == nil {
-		for _, e := range es {
-			if e.IsDir() && strings.HasPrefix(e.Name(), "s") && !live[e.Name()] {
-				_ = os.RemoveAll(filepath.Join(m.reg.SessionsDir(), e.Name()))
-			}
+	live := map[string]bool{}
+	for _, s := range ss {
+		live[fmt.Sprintf("s%d", s.ID)] = true
+	}
+	es, err := os.ReadDir(m.reg.SessionsDir())
+	if err != nil {
+		return err
+	}
+	for _, e := range es {
+		if !e.IsDir() {
+			continue
 		}
+		n, cerr := strconv.Atoi(strings.TrimPrefix(e.Name(), "s"))
+		if cerr != nil || n <= 0 || live[e.Name()] {
+			continue // not a session dir, or a registered/in-flight one
+		}
+		if fi, ierr := e.Info(); ierr == nil && time.Since(fi.ModTime()) < orphanSweepGrace {
+			continue // too young to call orphaned
+		}
+		_ = os.RemoveAll(filepath.Join(m.reg.SessionsDir(), e.Name()))
 	}
 	return nil
 }
