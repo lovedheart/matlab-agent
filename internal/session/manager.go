@@ -314,6 +314,21 @@ func (m *Manager) Prune() error {
 		}
 		_ = os.RemoveAll(dir) // registry entry gone; nothing may reuse these files
 	}
+	// Orphan dirs (stop/prune interrupted mid-way leave a dir with no
+	// registry row): sweep any sessions/s<n> not backed by a live entry.
+	live := map[string]bool{}
+	if ss, err := m.reg.All(); err == nil {
+		for _, s := range ss {
+			live[filepath.Base(m.reg.SessionDir(s.ID))] = true
+		}
+	}
+	if es, err := os.ReadDir(m.reg.SessionsDir()); err == nil {
+		for _, e := range es {
+			if e.IsDir() && strings.HasPrefix(e.Name(), "s") && !live[e.Name()] {
+				_ = os.RemoveAll(filepath.Join(m.reg.SessionsDir(), e.Name()))
+			}
+		}
+	}
 	return nil
 }
 
