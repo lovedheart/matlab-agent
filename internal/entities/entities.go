@@ -87,6 +87,7 @@ type Manager interface {
 	ClientFor(id int) (SessionClient, Session, error) // by id
 	DefaultClient() (SessionClient, Session, error)   // sole running session
 	ResolveSessionID(v string) (int, error)           // "s2"/"2" → 2
+	SessionDir(id int) (string, error)                // state dir of a session
 }
 
 // ---- errors → process exit codes (0/1/2/3) ----

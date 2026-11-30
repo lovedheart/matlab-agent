@@ -263,6 +263,15 @@ func (m *Manager) DefaultClient() (entities.SessionClient, entities.Session, err
 	return c, s, err
 }
 
+// SessionDir returns the state directory recorded for a registered session.
+func (m *Manager) SessionDir(id int) (string, error) {
+	s, err := m.get(id)
+	if err != nil {
+		return "", err
+	}
+	return s.Dir, nil
+}
+
 // ResolveSessionID interprets a --session value ("s2" / "2").
 func (m *Manager) ResolveSessionID(v string) (int, error) {
 	v = strings.TrimPrefix(strings.TrimSpace(v), "s")

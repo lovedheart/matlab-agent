@@ -92,7 +92,7 @@ func startMATLABSessionCmd() entities.Command {
 				}
 			}
 			if s.ShowDesktop {
-				annotateDesktopTitle(s.ID, s.PID)
+				annotateDesktopTitle(ctx, s)
 			}
 			d.Out.Result(
 				map[string]any{
@@ -106,129 +106,223 @@ func startMATLABSessionCmd() entities.Command {
 	}
 }
 
-// annotateDesktopTitle renames the MATLAB desktop's window so several
-// desktop sessions are tellable apart. R2026b renders the desktop chrome in
-// a separate MATLABWindow child process (the compute process's own AWT sees
-// zero frames, so there is no in-eval hook); we find that child and set its
-// window names over X11/XWayland via xdotool. The UI rewrites the title on
-// its own (layout/license/model events), so a detached watcher re-asserts
-// the tag until the session's MATLAB exits. Best-effort: no DISPLAY, no
-// xdotool, or a pure-Wayland UI degrades to a silent no-op.
-func annotateDesktopTitle(id, pid int) {
-	display := workingDisplay()
-	if display == "" {
-		return // no usable X11 display (headless or pure Wayland)
+// annotateDesktopTitle tags a desktop session's windows (" | Connected to
+// Agent (Session ID: N)") so several are tellable apart. R2026b renders the
+// desktop chrome in a separate MATLABWindow child and model/figure windows
+// in a catapult MATLAB sibling (the compute process's AWT sees zero frames,
+// so there is no in-eval hook); we rename their X windows out-of-band. A
+// detached watcher re-asserts titles for the session's lifetime (MATLAB
+// retitles its own windows and new ones appear later). Everything here is
+// best-effort and ctx-bounded: no usable DISPLAY, missing tools, or a wedged
+// X server degrade to a no-op and must never hang or break start.
+func annotateDesktopTitle(ctx context.Context, s entities.Session) {
+	id, pid := s.ID, s.PID
+	actx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	for _, tool := range []string{"xdotool", "xprop", "xwininfo", "pgrep", "timeout"} {
+		if _, err := exec.LookPath(tool); err != nil {
+			fmt.Fprintf(os.Stderr, "mat: desktop title annotation skipped: %s not found\n", tool)
+			return
+		}
 	}
-	if _, err := exec.LookPath("xdotool"); err != nil {
-		return
+	display := workingDisplay(actx)
+	if display == "" {
+		return // no usable X11 display (headless, pure Wayland, or wedged)
 	}
 	env := append(os.Environ(), "DISPLAY="+display)
 	uiPID := ""
-	deadline := time.Now().Add(20 * time.Second)
-	for uiPID == "" && time.Now().Before(deadline) {
-		if out, err := exec.Command("pgrep", "-P", strconv.Itoa(pid), "-f", "MATLABWindow").Output(); err == nil && len(bytes.TrimSpace(out)) > 0 {
+	for actx.Err() == nil && uiPID == "" {
+		if out, err := envRun(actx, env, "pgrep", "-P", strconv.Itoa(pid), "-f", "MATLABWindow"); err == nil && len(bytes.TrimSpace(out)) > 0 {
 			uiPID = strings.Fields(string(out))[0]
 			break
 		}
-		time.Sleep(500 * time.Millisecond)
+		select {
+		case <-actx.Done():
+		case <-time.After(500 * time.Millisecond):
+		}
 	}
 	if uiPID == "" {
 		return // no desktop UI process (headless, or a UI we cannot address)
 	}
-	tag := fmt.Sprintf("| Connected to Agent (Session ID: %d)", id)
-	unhide := `unhide() {
-  w=$1
-  case "$(xwininfo -id "$w" 2>/dev/null)" in
-    *"Map State: IsViewable"*) ;;
-    *) return ;;
-  esac
-  case "$(xprop -id "$w" _NET_WM_STATE 2>/dev/null)" in
-    *HIDDEN*) ;;
-    *) return ;;
-  esac
-  xdotool windowactivate "$w" 2>/dev/null
-}
-`
+	tag := fmt.Sprintf("%s (Session ID: %d)", tagMarker, id)
 	// One synchronous pass so the title is right when `start` returns...
 	pids := windowPIDs(pid)
-	assertTitle(env, pids, tag)
-	unhidePass(env, pids, tag)
+	assertTitle(actx, env, pids, tag)
+	// An XWayland/GNOME race can leave a freshly mapped window minimized
+	// (renders without a titlebar). Clear it here only — the watcher must
+	// never activate windows, or a user-minimized window becomes
+	// un-minimizable (focus stealing every cycle).
+	unhidePass(actx, env, pids)
 	// GNOME draws no titlebar for maximized windows, so a maximized restore
-	// hides the tag entirely; start every desktop windowed.
-	unmaximize(env, pids)
-	// ...then a detached loop: the desktop rewrites its own title, new
-	// figure/model windows appear later, and this process (mat) is about to
-	// exit. Every 5 s over the session's whole process tree (the desktop,
-	// figures and Simulink windows live in different child processes), tag
-	// each mapped, named window; re-clear stale minimized state. Base title
-	// = everything before the first " | " (older tags are replaced, not
-	// doubled).
-	script := fmt.Sprintf(`%stag=%q
-while kill -0 %d 2>/dev/null; do
+	// hides the tag entirely; start every desktop windowed. (Deliberately
+	// discards a saved maximized state.)
+	unmaximize(actx, env, pids)
+	// ...then a detached loop: MATLAB rewrites its own titles and new
+	// figure/model/app windows appear later, while this process (mat) is
+	// about to exit. Every 5 s it re-walks the session's process tree
+	// (compute pid + descendants 2 levels, capped) and re-tags windows whose
+	// title is not exactly the expected one — replacing stale or foreign
+	// session tags, never doubling. X clients run under `timeout` so a
+	// wedged display cannot strand the loop past its own exit check; it
+	// also exits when the guarded pid dies or stops being MATLAB (pid
+	// reuse), or after 12 h.
+	script := fmt.Sprintf(`%s (Session ID: %d)
+tag=%q
+base_of() {
+  b=$1
+  case $b in *' | Connected to Agent (Session ID: '*) b=${b%%" | Connected to Agent (Session ID: "*} ;; esac
+  case $b in *'  |  Session ID: s'*) b=${b%%"  |  Session ID: s"*} ;; esac
+  printf %%s "$b"
+}
+start=$(date +%%s)
+while kill -0 %d 2>/dev/null && [ "$(cat /proc/%d/comm 2>/dev/null)" = MATLAB ]; do
+  [ $(( $(date +%%s) - start )) -gt 43200 ] && exit 0
   kids=%d
-  pids=$kids
+  pids=$(for p in $kids; do pgrep -P $p 2>/dev/null; done; echo $kids | tr ' ' '\n')
   i=0
   while [ $i -lt 2 ]; do
-    nk=$(for p in $kids; do pgrep -P $p 2>/dev/null; done)
+    nk=$(for p in $(printf '%%s\n' $pids | sort -u); do pgrep -P $p 2>/dev/null; done)
     [ -z "$nk" ] && break
     pids="$pids $nk"
-    kids=$nk
     i=$((i+1))
   done
-  for p in $pids; do
-    for w in $(xdotool search --pid $p 2>/dev/null); do
-      n=$(xdotool getwindowname "$w" 2>/dev/null) || continue
-      case "$n" in
-        ""|*"Qt NET_WM User Time"*) continue ;;
-        *"Connected to Agent"*) unhide "$w"; continue ;;
-      esac
-      case "$(xwininfo -id "$w" 2>/dev/null)" in
-        *"Map State: IsViewable"*) ;; *) continue ;;
-      esac
-      t="${n%%%% | *} $tag"
-      xprop -id "$w" -f _NET_WM_NAME 8u -set _NET_WM_NAME "$t" 2>/dev/null
-      xprop -id "$w" -f WM_NAME 8s -set WM_NAME "$t" 2>/dev/null
+  for p in $(printf '%%s\n' $pids | sort -u | head -48); do
+    for w in $(timeout 2 xdotool search --pid $p 2>/dev/null); do
+      n=$(timeout 2 xdotool getwindowname "$w" 2>/dev/null) || continue
+      case $n in ""|*"Qt NET_WM User Time"*) continue ;; esac
+      timeout 2 xwininfo -id "$w" 2>/dev/null | grep -q "Map State: IsViewable" || continue
+      timeout 2 xprop -id "$w" WM_CLASS 2>/dev/null | grep -qi MATLAB || continue
+      b=$(base_of "$n")
+      [ -z "$b" ] && continue
+      [ "$n" = "$b $tag" ] && continue
+      timeout 2 xprop -id "$w" -f _NET_WM_NAME 8u -set _NET_WM_NAME "$b $tag" 2>/dev/null
+      timeout 2 xprop -id "$w" -f WM_NAME 8s -set WM_NAME "$b $tag" 2>/dev/null
     done
   done
   sleep 5
-done`, unhide, tag, pid, pid)
+done`, watcherSentinel, id, tag, pid, pid, pid)
 	cmd := exec.Command("sh", "-c", script)
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
 	cmd.Env = env
 	cmd.Stdout, cmd.Stderr, cmd.Stdin = nil, nil, nil
-	_ = cmd.Start() // orphaned by design; reaped when it exits with MATLAB
+	if err := cmd.Start(); err == nil && s.Dir != "" {
+		// Record the watcher pid so `stop` can kill exactly this process.
+		_ = os.WriteFile(filepath.Join(s.Dir, watcherPIDFile), []byte(strconv.Itoa(cmd.Process.Pid)), 0o600)
+	}
 }
 
-// workingDisplay returns an X11 DISPLAY that xdotool can actually open —
+// watcherSentinel is the first script line of the title watcher, matching
+// which is how `stop` finds an orphaned watcher without pkill -f false
+// positives on unrelated shells that merely mention the tag.
+const (
+	watcherSentinel = "# mat-desktop-watcher"
+	watcherPIDFile  = "title-watcher.pid"
+)
+
+// tagMarker identifies titles this CLI owns; the full tag is
+// "<tagMarker> (Session ID: <n>)".
+const tagMarker = "| Connected to Agent"
+
+// clearDesktopTitles strips this session's title tags and kills its (possibly
+// orphaned) title watcher on stop, so no tag outlives the session. Windows
+// are matched by title, not pid: MATLABWindow children can outlive the
+// compute process and get reparented out of the session tree. The watcher is
+// killed by recorded pid, with an anchored sentinel pkill as fallback for
+// watchers started by an older binary.
+func clearDesktopTitles(ctx context.Context, id int, dir string) {
+	actx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	if dir != "" {
+		pf := filepath.Join(dir, watcherPIDFile)
+		if b, err := os.ReadFile(pf); err == nil {
+			if wpid, err := strconv.Atoi(strings.TrimSpace(string(b))); err == nil && wpid > 0 {
+				// Guard against pid reuse: only kill a plain shell.
+				if comm, cerr := os.ReadFile("/proc/" + strconv.Itoa(wpid) + "/comm"); cerr == nil {
+					switch strings.TrimSpace(string(comm)) {
+					case "sh", "dash":
+						_ = syscall.Kill(wpid, syscall.SIGKILL)
+					}
+				}
+			}
+			_ = os.Remove(pf)
+		}
+	}
+	d := workingDisplay(actx)
+	if d == "" {
+		return
+	}
+	env := append(os.Environ(), "DISPLAY="+d)
+	envDo(actx, env, "pkill", "-f", fmt.Sprintf(`^sh -c %s \(Session ID: %d\)`, watcherSentinel, id))
+	out, err := envRun(actx, env, "xdotool", "search", "--name", fmt.Sprintf(`Connected to Agent \(Session ID: %d\)`, id))
+	if err != nil {
+		return
+	}
+	for _, w := range strings.Fields(string(out)) {
+		name, err := envRun(actx, env, "xdotool", "getwindowname", w)
+		n := strings.TrimSpace(string(name))
+		if err != nil {
+			continue
+		}
+		if base := stripTag(n); base != n && base != "" {
+			setTitle(actx, env, w, base)
+		}
+	}
+}
+
+// stripTag removes a tag this CLI appended (current or first-generation
+// format); it never touches other " | " content (e.g. "model.slx | Draft").
+func stripTag(n string) string {
+	if i := strings.LastIndex(n, tagMarker+" (Session ID: "); i >= 0 {
+		return strings.TrimRight(n[:i], " ")
+	}
+	if i := strings.LastIndex(n, "  |  Session ID: s"); i >= 0 {
+		return strings.TrimRight(n[:i], " ")
+	}
+	return n
+}
+
+// workingDisplay returns an X11 DISPLAY that an X client can actually open —
 // desktop environments export values (e.g. the Wayland socket name) that
-// XClient apps reject. Empty when none works.
-func workingDisplay() string {
+// XClient apps reject, and a wedged server must not stall the probe. Empty
+// when none responds.
+func workingDisplay(ctx context.Context) string {
 	seen := map[string]bool{}
 	for _, d := range []string{os.Getenv("DISPLAY"), ":0", ":1"} {
 		if d == "" || seen[d] {
 			continue
 		}
 		seen[d] = true
-		cmd := exec.Command("xdotool", "getdisplaygeometry")
+		cctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+		cmd := exec.CommandContext(cctx, "xdotool", "getdisplaygeometry")
 		cmd.Env = append(os.Environ(), "DISPLAY="+d)
-		if err := cmd.Run(); err == nil {
+		err := cmd.Run()
+		cancel()
+		if err == nil {
 			return d
 		}
 	}
 	return ""
 }
 
-// windowPIDs lists the compute pid plus its descendants two levels down —
-// the desktop (MATLABWindow), figure/model windows (catapult MATLAB child)
-// and any future UI helper all own X windows from different processes.
+// windowPIDs lists the compute pid plus its descendants two levels down,
+// capped — the desktop (MATLABWindow), figure/model windows (catapult MATLAB
+// child) and any future UI helper all own X windows from different
+// processes.
 func windowPIDs(root int) []string {
 	pids := []string{strconv.Itoa(root)}
 	frontier := pids
 	for depth := 0; depth < 2 && len(frontier) > 0 && len(pids) < 48; depth++ {
 		var next []string
 		for _, p := range frontier {
-			if out, err := exec.Command("pgrep", "-P", p).Output(); err == nil {
-				next = append(next, strings.Fields(string(out))...)
+			out, err := exec.Command("pgrep", "-P", p).Output()
+			if err != nil {
+				continue
+			}
+			for _, c := range strings.Fields(string(out)) {
+				if len(pids)+len(next) >= 48 {
+					break
+				}
+				next = append(next, c)
 			}
 		}
 		pids = append(pids, next...)
@@ -237,76 +331,84 @@ func windowPIDs(root int) []string {
 	return pids
 }
 
-// assertTitle tags every mapped, named window of the given processes that
-// does not yet carry the tag (figures, Simulink models, the desktop). A
-// previously appended tag (" | ...") is replaced, never doubled. Renaming
-// goes through xprop, NOT xdotool: Mutter reads the title from
-// _NET_WM_NAME typed UTF8_STRING, and xdotool's WM_NAME-only (or wrongly
-// typed) rename leaves an empty titlebar.
-func assertTitle(env []string, pids []string, tag string) {
+// assertTitle ensures every mapped MATLAB window of the given processes
+// carries exactly this session's tag (figures, Simulink models, apps, the
+// desktop), correcting stale or foreign session ids. Renaming goes through
+// xprop, NOT xdotool: Mutter reads the title from _NET_WM_NAME typed
+// UTF8_STRING, and xdotool's WM_NAME-only (or wrongly typed) rename leaves
+// an empty titlebar.
+func assertTitle(ctx context.Context, env []string, pids []string, tag string) {
 	for _, p := range pids {
-		out, err := envRun(env, "xdotool", "search", "--pid", p)
+		out, err := envRun(ctx, env, "xdotool", "search", "--pid", p)
 		if err != nil {
 			continue
 		}
 		for _, w := range strings.Fields(string(out)) {
-			name, err := envRun(env, "xdotool", "getwindowname", w)
+			name, err := envRun(ctx, env, "xdotool", "getwindowname", w)
 			if err != nil {
 				continue
 			}
 			n := strings.TrimSpace(string(name))
-			if n == "" || strings.Contains(n, "Connected to Agent") || strings.Contains(n, "Qt NET_WM User Time") {
+			if n == "" || strings.Contains(n, "Qt NET_WM User Time") {
 				continue
 			}
-			if info, _ := envRun(env, "xwininfo", "-id", w); !strings.Contains(string(info), "Map State: IsViewable") {
+			if info, _ := envRun(ctx, env, "xwininfo", "-id", w); !strings.Contains(string(info), "Map State: IsViewable") {
 				continue
 			}
-			base := n
-			if i := strings.Index(n, " | "); i >= 0 {
-				base = strings.TrimRight(n[:i], " ") // older "| Session ID:" tag
+			// Only MATLAB's own windows: don't tag third-party GUIs the
+			// session happens to launch.
+			if class, _ := envRun(ctx, env, "xprop", "-id", w, "WM_CLASS"); !strings.Contains(strings.ToLower(string(class)), "matlab") {
+				continue
 			}
-			setTitle(env, w, base+" "+tag)
+			base := stripTag(n)
+			if base == "" || base+" "+tag == n {
+				continue
+			}
+			setTitle(ctx, env, w, base+" "+tag)
 		}
 	}
 }
 
 // setTitle writes the window title the way EWMH wants it: _NET_WM_NAME as
 // UTF8_STRING plus WM_NAME (COMPOUND_TEXT), both via xprop.
-func setTitle(env []string, w, title string) {
-	_ = envCmd(env, "xprop", "-id", w, "-f", "_NET_WM_NAME", "8u", "-set", "_NET_WM_NAME", title).Run()
-	_ = envCmd(env, "xprop", "-id", w, "-f", "WM_NAME", "8s", "-set", "WM_NAME", title).Run()
+func setTitle(ctx context.Context, env []string, w, title string) {
+	envDo(ctx, env, "xprop", "-id", w, "-f", "_NET_WM_NAME", "8u", "-set", "_NET_WM_NAME", title)
+	envDo(ctx, env, "xprop", "-id", w, "-f", "WM_NAME", "8s", "-set", "WM_NAME", title)
 }
 
 // unhidePass clears the minimized/hidden window-manager state that XWayland
 // or GNOME can leave on a freshly mapped MATLAB window (renders it without a
-// titlebar). Bounded: the state can arrive after mapping, so keep polling
-// while visible tagged windows report HIDDEN.
-func unhidePass(env []string, pids []string, tag string) {
-	deadline := time.Now().Add(8 * time.Second)
-	for {
+// titlebar). Only used synchronously at start; the watcher must not
+// re-activate (focus stealing). Bounded by ctx.
+func unhidePass(ctx context.Context, env []string, pids []string) {
+	for ctx.Err() == nil {
 		hidden := false
 		for _, p := range pids {
-			out, err := envRun(env, "xdotool", "search", "--pid", p)
+			out, err := envRun(ctx, env, "xdotool", "search", "--pid", p)
 			if err != nil {
 				continue
 			}
 			for _, w := range strings.Fields(string(out)) {
-				name, err := envRun(env, "xdotool", "getwindowname", w)
-				if err != nil || !strings.Contains(string(name), "Connected to Agent") {
+				name, err := envRun(ctx, env, "xdotool", "getwindowname", w)
+				if err != nil || !strings.Contains(string(name), tagMarker) {
 					continue
 				}
-				info, _ := envRun(env, "xwininfo", "-id", w)
-				state, _ := envRun(env, "xprop", "-id", w, "_NET_WM_STATE")
+				info, _ := envRun(ctx, env, "xwininfo", "-id", w)
+				state, _ := envRun(ctx, env, "xprop", "-id", w, "_NET_WM_STATE")
 				if strings.Contains(string(info), "Map State: IsViewable") && strings.Contains(string(state), "HIDDEN") {
-					_ = envCmd(env, "xdotool", "windowactivate", w).Run()
+					envDo(ctx, env, "xdotool", "windowactivate", w)
 					hidden = true
 				}
 			}
 		}
-		if !hidden || time.Now().After(deadline) {
+		if !hidden {
 			return
 		}
-		time.Sleep(500 * time.Millisecond)
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(500 * time.Millisecond):
+		}
 	}
 }
 
@@ -315,26 +417,26 @@ func unhidePass(env []string, pids []string, tag string) {
 // titlebar of maximized windows entirely, so the tag would be set but
 // unrenderable. Needs the tiny wm_state helper (compiled once into the user
 // cache dir); silently skipped without a C compiler.
-func unmaximize(env []string, pids []string) {
-	helper := wmStateHelper()
+func unmaximize(ctx context.Context, env []string, pids []string) {
+	helper := wmStateHelper(ctx)
 	if helper == "" {
 		return
 	}
 	for _, p := range pids {
-		out, err := envRun(env, "xdotool", "search", "--pid", p)
+		out, err := envRun(ctx, env, "xdotool", "search", "--pid", p)
 		if err != nil {
 			continue
 		}
 		for _, w := range strings.Fields(string(out)) {
-			info, _ := envRun(env, "xwininfo", "-id", w)
+			info, _ := envRun(ctx, env, "xwininfo", "-id", w)
 			if !strings.Contains(string(info), "Map State: IsViewable") {
 				continue
 			}
-			state, _ := envRun(env, "xprop", "-id", w, "_NET_WM_STATE")
+			state, _ := envRun(ctx, env, "xprop", "-id", w, "_NET_WM_STATE")
 			if !strings.Contains(string(state), "MAXIMIZED") {
 				continue
 			}
-			_ = envCmd(env, helper, w, "remove", "_NET_WM_STATE_MAXIMIZED_HORZ", "_NET_WM_STATE_MAXIMIZED_VERT").Run()
+			envDo(ctx, env, helper, w, "remove", "_NET_WM_STATE_MAXIMIZED_HORZ", "_NET_WM_STATE_MAXIMIZED_VERT")
 		}
 	}
 }
@@ -364,49 +466,70 @@ int main(int argc, char **argv) {
   XFlush(d); XCloseDisplay(d); return 0;
 }`
 
-func wmStateHelper() string {
+// wmStateHelper compiles the EWMH sender once into the user cache dir and
+// returns its path ("" if impossible). Compilation is atomic (temp file +
+// rename, like the rename itself) so a concurrent start can never exec a
+// partially written binary, and failure is remembered so a machine without a
+// C compiler does not retry on every start.
+func wmStateHelper(ctx context.Context) string {
 	dir, err := os.UserCacheDir()
 	if err != nil {
 		return ""
 	}
 	dir = filepath.Join(dir, "matlab-agent")
 	bin := filepath.Join(dir, "wm_state")
-	if st, err := os.Stat(bin); err == nil && st.Size() > 0 {
+	if st, err := os.Stat(bin); err == nil && st.Mode().IsRegular() && st.Size() > 1024 && st.Mode().Perm()&0o111 != 0 {
 		return bin
 	}
-	if err := os.MkdirAll(dir, 0o755); err != nil {
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return ""
+	}
+	if _, err := os.Stat(filepath.Join(dir, "wm_state.failed")); err == nil {
 		return ""
 	}
 	src := filepath.Join(dir, "wm_state.c")
-	if err := os.WriteFile(src, []byte(wmStateC), 0o644); err != nil {
+	if err := os.WriteFile(src, []byte(wmStateC), 0o600); err != nil {
 		return ""
 	}
+	tmp := bin + ".tmp"
 	for _, cc := range []string{"cc", "gcc", "clang"} {
 		if _, err := exec.LookPath(cc); err != nil {
 			continue
 		}
-		c := exec.Command(cc, "-O2", "-o", bin, src, "-lX11")
-		if err := c.Run(); err == nil {
+		cctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+		c := exec.CommandContext(cctx, cc, "-O2", "-o", tmp, src, "-lX11")
+		err := c.Run()
+		cancel()
+		if err != nil {
+			continue
+		}
+		if err := os.Chmod(tmp, 0o755); err == nil && os.Rename(tmp, bin) == nil {
 			return bin
 		}
 	}
+	_ = os.Remove(tmp)
+	_ = os.WriteFile(filepath.Join(dir, "wm_state.failed"), []byte("no usable C compiler for wm_state\n"), 0o600)
 	return ""
 }
 
-func envRun(env []string, name string, args ...string) ([]byte, error) {
-	cmd := exec.Command(name, args...)
+func envRun(ctx context.Context, env []string, name string, args ...string) ([]byte, error) {
+	cctx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(cctx, name, args...)
 	cmd.Env = env
 	return cmd.Output()
 }
 
-func envCmd(env []string, name string, args ...string) *exec.Cmd {
-	cmd := exec.Command(name, args...)
+// envDo runs a UI helper with a bounded deadline and ignores the outcome —
+// every title call is best-effort.
+func envDo(ctx context.Context, env []string, name string, args ...string) {
+	cctx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(cctx, name, args...)
 	cmd.Env = env
-	return cmd
+	_ = cmd.Run()
 }
 
-// PROVENANCE: stop_matlab_session — upstream tools/multisession/
-// stopmatlabsession (args: session_id).
 func stopMATLABSessionCmd() entities.Command {
 	return entities.Command{
 		Name:    "stop_matlab_session",
@@ -421,9 +544,11 @@ func stopMATLABSessionCmd() entities.Command {
 				return err
 			}
 			start := time.Now()
+			dir, _ := d.Manager.SessionDir(id)
 			if err := d.Manager.Stop(ctx, id); err != nil {
 				return err
 			}
+			clearDesktopTitles(ctx, id, dir)
 			d.Out.Result(
 				map[string]any{"response_text": fmt.Sprintf("MATLAB session s%d stopped", id)},
 				fmt.Sprintf("s%d stopped in %.1fs", id, time.Since(start).Seconds()))
