@@ -278,7 +278,7 @@ func (m *Manager) Stop(ctx context.Context, id int) error {
 	// Purge the canonical dir only: a row's Dir field is data, not a
 	// license to delete whatever path it declares.
 	_ = os.RemoveAll(m.reg.SessionDir(id)) // session over: purge reusable state
-	return m.reg.Remove(id)                // pinned row: gone before the id is free again
+	return m.reg.RemoveIfStopping(id)      // pinned row only: a re-claimed id is left alone
 }
 
 func (m *Manager) List(ctx context.Context) ([]entities.Session, error) {
@@ -470,7 +470,7 @@ func (m *Manager) pruneDead(pruned []entities.Session) error {
 			continue // re-claimed or being stopped elsewhere: not ours
 		}
 		_ = os.RemoveAll(m.reg.SessionDir(s.ID)) // canonical only (row Dir is data, not a purge order)
-		if err := m.reg.Remove(s.ID); err != nil {
+		if err := m.reg.RemoveIfStopping(s.ID); err != nil {
 			return err
 		}
 	}

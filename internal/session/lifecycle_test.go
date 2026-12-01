@@ -151,9 +151,31 @@ func TestMarkStoppingGuards(t *testing.T) {
 	if ss[0].PID != -1 || ss[0].State != entities.StateStopped {
 		t.Fatalf("pinned row: %+v", ss[0])
 	}
+	// Pin re-stamps StartedAt: an in-flight tombstone is never
+	// staleness-selectable for prune (F15-A).
+	if since, perr := time.Parse(time.RFC3339, ss[0].StartedAt); perr != nil || time.Since(since) > time.Minute {
+		t.Fatalf("pin did not re-stamp StartedAt: %q", ss[0].StartedAt)
+	}
 	// A second actor's snapshot (pre-pin PID) must not match the tombstone.
 	if ok, _ := r.MarkStopping(p.ID, p); ok {
 		t.Fatal("second pin of the same row matched")
+	}
+	// RemoveIfStopping refuses a re-claimed row and accepts the tombstone.
+	if err := r.RemoveIfStopping(p.ID); err != nil {
+		t.Fatal(err)
+	}
+	if ss, _ := r.All(); len(ss) != 0 {
+		t.Fatalf("tombstone survived RemoveIfStopping: %+v", ss)
+	}
+	reclaimed, err := r.Claim(entities.Session{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := r.RemoveIfStopping(reclaimed.ID); err != nil {
+		t.Fatal(err)
+	}
+	if ss, _ := r.All(); len(ss) != 1 || ss[0].PID != 0 {
+		t.Fatalf("RemoveIfStopping ate a re-claimed row: %+v", ss)
 	}
 }
 
@@ -227,5 +249,45 @@ func TestStopIgnoresForeignRowDir(t *testing.T) {
 	}
 	if rows, _ := m.reg.All(); len(rows) != 0 {
 		t.Fatalf("row survived stop: %+v", rows)
+	}
+}
+
+// TestPinnedTombstoneNotPruneSelectable replays round-15 F15-A: a dead
+// old session pinned mid-stop must vanish from the prune verdict (pin
+// re-stamps StartedAt), while a crash-frozen pin still ages out.
+func TestPinnedTombstoneNotPruneSelectable(t *testing.T) {
+	t.Setenv("MATLAB_AGENT_HOME", t.TempDir())
+	m, err := NewManager()
+	if err != nil {
+		t.Fatal(err)
+	}
+	row, err := m.reg.Claim(entities.Session{StartedAt: "2020-01-01T00:00:00Z"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(m.reg.SessionDir(row.ID), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if ok, err := m.reg.MarkStopping(row.ID, row); err != nil || !ok {
+		t.Fatalf("pin: ok=%v err=%v", ok, err)
+	}
+	verdict, _, err := m.doctorRows()
+	if err != nil || len(verdict) != 0 {
+		t.Fatalf("in-flight tombstone prune-selectable: %v err=%v", verdict, err)
+	}
+	// Simulate a crash-frozen pin: age the tombstone past grace.
+	if err := m.reg.Update(row.ID, func(s *entities.Session) {
+		s.StartedAt = time.Now().UTC().Add(-3 * time.Hour).Format(time.RFC3339)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.Prune(); err != nil {
+		t.Fatal(err)
+	}
+	if rows, _ := m.reg.All(); len(rows) != 0 {
+		t.Fatalf("frozen tombstone survived prune: %+v", rows)
+	}
+	if _, err := os.Stat(m.reg.SessionDir(row.ID)); !os.IsNotExist(err) {
+		t.Fatal("frozen tombstone dir survived prune")
 	}
 }

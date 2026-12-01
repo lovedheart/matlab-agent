@@ -118,6 +118,28 @@ func (r *Registry) Remove(id int) error {
 	})
 }
 
+// RemoveIfStopping deletes the row for id only while it is still a
+// stopping tombstone (PID < 0), so the final delete of a pinned cleanup
+// can never remove a row that was re-claimed under the same id in the
+// meantime. A row that is already gone is success.
+func (r *Registry) RemoveIfStopping(id int) error {
+	return r.withLock(func() error {
+		ss, err := r.load()
+		if err != nil {
+			return err
+		}
+		for i := range ss {
+			if ss[i].ID == id {
+				if ss[i].PID >= 0 {
+					return nil // re-claimed: not ours to delete
+				}
+				return r.save(append(ss[:i], ss[i+1:]...))
+			}
+		}
+		return nil // already gone
+	})
+}
+
 // Update mutates the session with the given id in place.
 func (r *Registry) Update(id int, fn func(*entities.Session)) error {
 	return r.withLock(func() error {
@@ -299,6 +321,11 @@ func (r *Registry) MarkStopping(id int, want entities.Session) (bool, error) {
 				return nil // changed under us: not ours to purge
 			}
 			ss[i].PID = -1
+			// Re-stamp freshness at pin time: an IN-FLIGHT tombstone must
+			// not be staleness-selectable for prune (Doctor's PID<=0 branch
+			// reads StartedAt); a crash-frozen pin then self-heals at most
+			// orphanSweepGrace after the pin, not after the session start.
+			ss[i].StartedAt = time.Now().UTC().Format(time.RFC3339)
 			matched = true
 			return r.save(ss)
 		}
