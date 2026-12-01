@@ -1,6 +1,6 @@
 # mat — token-lean MATLAB agent CLI
 
-A drop-in **command-line** alternative to the [MATLAB MCP Core Server](https://github.com/matlab/matlab-mcp-server), mimicking its tool surface 1:1. Same mechanism (launch MATLAB → Embedded Connector over self-signed TLS), but **no MCP**: an agent invokes `mat <tool>` as a shell command, so zero tool schemas sit resident in the prompt (≈2–5k tokens saved per session) and each result is a short, truncated line.
+A drop-in **command-line** alternative to the [MATLAB MCP Core Server](https://github.com/matlab/matlab-mcp-server), mimicking its tool surface 1:1, and fully compatible with the [Simulink Agentic Toolkit](https://github.com/matlab/simulink-agentic-toolkit) (all nine `model_*` tools) when installed. Same mechanism (launch MATLAB → Embedded Connector over self-signed TLS), but **no MCP**: an agent invokes `mat <tool>` as a shell command, so zero tool schemas sit resident in the prompt (≈2–5k tokens saved per session) and each result is a short, truncated line.
 
 ```
 mat start_matlab_session                     # → s1 pid=12345 port=55001 dir=/home/me/proj
