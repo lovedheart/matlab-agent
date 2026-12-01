@@ -23,9 +23,13 @@ mat stop_matlab_session s1
 | `mat list_available_matlabs` | `list_available_matlabs` |
 | `mat start_matlab_session [--matlab_root DIR] [--starting_dir DIR] [--show_desktop] [--timeout N]` | `start_matlab_session` |
 | `mat stop_matlab_session <sN>` | `stop_matlab_session` |
-| extras: `mat list_sessions`, `mat doctor [--prune]`, `mat tools` | (CLI-only helpers) |
+| extras: `mat list_sessions`, `mat doctor [--prune]`, `mat tools`, `mat simulink_tools` | (CLI-only helpers) |
 
 Every execution command takes `--session sN` (default: the sole running session; ambiguous → error listing choices). Exit codes: `0` ok · `1` MATLAB error (text on stderr) · `2` usage · `3` no/lost session. Global `--json` for machine output; long outputs truncated at 200 lines (`MATLAB_AGENT_MAX_LINES`).
+
+## Simulink `model_*` tools (optional)
+
+If the [Simulink Agentic Toolkit](https://github.com/matlab/simulink-agentic-toolkit) is installed for the MATLAB that `mat` launches, its nine `model_*` tools (`model_overview`, `model_read`, `model_edit`, `model_check`, `model_read_diagnostics`, `model_test`, `model_query_params`, `model_resolve_params`, `model_scan`) are served as `mat model_<tool> --model FILE --scope SCOPE --<param> …` in the same headless registry sessions. Flags are derived at runtime from upstream's `tools.json` extension contract — `mat simulink_tools` lists the available set (empty without the toolbox, where these commands then do not exist). Suggested loop: `model_read` → `model_edit` → `model_check` → `model_test`.
 
 ## Multi-session
 
